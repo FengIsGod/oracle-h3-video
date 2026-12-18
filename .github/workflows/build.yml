@@ -13,7 +13,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo test --locked
+      - run: cargo test
       - run: cargo build --locked
       - run: |
           mkdir dist

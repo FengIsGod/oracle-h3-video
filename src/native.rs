@@ -4,7 +4,6 @@ use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use url::Url;
-use ytdlp_ejs::{JsChallengeOutput, JsChallengeResponse, RuntimeType};
 const WEB: &str = "https://www.youtube.com";
 const UA:&str="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 async fn fetch(req: RequestBuilder) -> Result<String> {
@@ -58,7 +57,7 @@ fn field(s: &str, key: &str) -> Option<String> {
 struct Track {
     url: Url,
     sig: Option<String>,
-    sp: String,
+
     meta: Value,
 }
 fn tracks(v: &Value) -> Vec<Track> {
@@ -69,40 +68,23 @@ if !super::allowed(&raw){return None}
 let mime=x["mimeType"].as_str()?;
 let codec=mime.split('"').nth(1).unwrap_or("unknown");
 let audio=mime.starts_with("audio/");
-Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),sp:field(c,"sp").unwrap_or("signature".into()),meta:json!({"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
+Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),meta:json!({"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
 }).collect()
 }
 fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
-    let mut queries = vec![];
-    for t in &items {
-        if let Some(s) = &t.sig {
-            queries.push(format!("sig:{s}"))
-        }
-        if let Some(n) = field(t.url.query().unwrap_or(""), "n").filter(|_| !js.is_empty()) {
-            queries.push(format!("n:{n}"))
-        }
-    }
-    queries.sort();
-    queries.dedup();
-    let mut answers = HashMap::new();
-    if !queries.is_empty() && !js.is_empty() {
-        let JsChallengeOutput::Result { responses, .. } =
-            ytdlp_ejs::run(js.clone(), RuntimeType::Boa, queries).context("boa")?
-        else {
-            anyhow::bail!("player parse")
-        };
-        for r in responses {
-            if let JsChallengeResponse::Result { data } = r {
-                answers.extend(data)
-            }
-        }
-    }
+    let mut ns: Vec<_> = items
+        .iter()
+        .filter_map(|t| field(t.url.query().unwrap_or(""), "n"))
+        .collect();
+    ns.sort();
+    ns.dedup();
+    let answers = if ns.is_empty() {
+        HashMap::new()
+    } else {
+        crate::player::transform(&js, ns)?
+    };
     let mut out = vec![];
     for mut t in items {
-        if let Some(s) = t.sig {
-            let Some(val) = answers.get(&s) else { continue };
-            t.url.query_pairs_mut().append_pair(&t.sp, val);
-        }
         if let Some(n) = field(t.url.query().unwrap_or(""), "n").filter(|_| !js.is_empty()) {
             let Some(val) = answers.get(&n) else { continue };
             let pairs: Vec<_> = t
@@ -222,12 +204,7 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         "ciphered tracks={}",
         items.iter().filter(|t| t.sig.is_some()).count()
     );
-    let js = if std::env::var("ENABLE_BOA").as_deref() == Ok("1") {
-        js
-    } else {
-        items.retain(|t| t.sig.is_none());
-        String::new()
-    };
+    items.retain(|t| t.sig.is_none());
     ensure!(!items.is_empty(), "no direct media");
     let d = &page["videoDetails"];
     let mut subtitles = json!({});
