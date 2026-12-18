@@ -57,6 +57,7 @@ fn field(s: &str, key: &str) -> Option<String> {
 struct Track {
     url: Url,
     sig: Option<String>,
+    sp: String,
 
     meta: Value,
 }
@@ -68,7 +69,7 @@ if !super::allowed(&raw){return None}
 let mime=x["mimeType"].as_str()?;
 let codec=mime.split('"').nth(1).unwrap_or("unknown");
 let audio=mime.starts_with("audio/");
-Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),meta:json!({"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
+Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),sp:field(c,"sp").unwrap_or_else(||"signature".into()),meta:json!({"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
 }).collect()
 }
 fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
@@ -78,13 +79,19 @@ fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
         .collect();
     ns.sort();
     ns.dedup();
-    let answers = if ns.is_empty() {
-        HashMap::new()
+    let sigs: std::collections::BTreeSet<_> = items.iter().filter_map(|t| t.sig.clone()).collect();
+    let (answers, signatures) = if ns.is_empty() && sigs.is_empty() {
+        (HashMap::new(), HashMap::new())
     } else {
-        crate::player::transform(&js, ns)?
+        crate::player::transform(&js, ns, sigs.into_iter().collect())?
     };
     let mut out = vec![];
     for mut t in items {
+        if let Some(sig) = t.sig {
+            t.url
+                .query_pairs_mut()
+                .append_pair(&t.sp, signatures.get(&sig).context("signature")?);
+        }
         if let Some(n) = field(t.url.query().unwrap_or(""), "n").filter(|_| !js.is_empty()) {
             let Some(val) = answers.get(&n) else { continue };
             let pairs: Vec<_> = t
@@ -204,7 +211,7 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         "ciphered tracks={}",
         items.iter().filter(|t| t.sig.is_some()).count()
     );
-    items.retain(|t| t.sig.is_none());
+
     ensure!(!items.is_empty(), "no direct media");
     let d = &page["videoDetails"];
     let mut subtitles = json!({});
