@@ -1,4 +1,5 @@
 mod native;
+mod playback;
 mod player;
 use anyhow::{ensure, Result};
 use bytes::{Buf, Bytes};
@@ -195,6 +196,12 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
             ),
         )
         .await;
+    }
+    if matches!(parts.as_slice(), ["", "v1", "videos", _, "playback"]) {
+        return match playback::manifest(&a, &v).await {
+            Ok(m) => reply(&mut s, 200, m).await,
+            Err(_) => reply(&mut s, 422, json!("No compatible MP4 tracks")).await,
+        };
     }
     let formats = list("formats");
     let link=match parts.as_slice(){

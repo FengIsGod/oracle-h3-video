@@ -69,7 +69,7 @@ if !super::allowed(&raw){return None}
 let mime=x["mimeType"].as_str()?;
 let codec=mime.split('"').nth(1).unwrap_or("unknown");
 let audio=mime.starts_with("audio/");
-Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),sp:field(c,"sp").unwrap_or_else(||"signature".into()),meta:json!({"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
+Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),sp:field(c,"sp").unwrap_or_else(||"signature".into()),meta:json!({"length":x["contentLength"].as_str().and_then(|s|s.parse::<u64>().ok()),"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
 }).collect()
 }
 fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
