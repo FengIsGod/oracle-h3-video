@@ -6,18 +6,18 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     env:
-      RUSTFLAGS: --cfg reqwest_unstable
+      RUSTFLAGS: --cfg reqwest_unstable -C debuginfo=0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo test --locked
-      - run: cargo build --locked --release
+      - run: cargo test
+      - run: cargo build --locked
       - run: |
           mkdir dist
-          cp Cargo.lock target/release/video dist/
+          cp Cargo.lock target/debug/video dist/
           cd dist
           sha256sum video > SHA256SUMS
       - uses: actions/upload-artifact@v4
