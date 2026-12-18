@@ -161,44 +161,14 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
     ensure!(super::valid(id), "id");
     let html = fetch(get(target)).await?;
     let page = embedded(&html, "ytInitialPlayerResponse = ")?;
-    let path = html
-        .split_once("/s/player/")
-        .context("player path")?
-        .1
-        .split_once("base.js")
-        .context("player file")?
-        .0;
-    ensure!(
-        path.len() < 160
-            && path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)),
-        "player path"
-    );
-    let js = fetch(
-        web.get(format!("{WEB}/s/player/{path}base.js"))
-            .header("user-agent", UA),
-    )
-    .await?;
-    let sts = js
-        .split_once("signatureTimestamp:")
-        .and_then(|(_, s)| {
-            s.split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-        .context("timestamp")?;
+    const MEDIA_UA:&str="Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
     let mut req = web
         .post(format!("{WEB}/youtubei/v1/player"))
         .header("cookie", &header)
         .header("origin", WEB)
-        .header("x-youtube-client-name", "7")
-        .header("x-youtube-client-version", "7.20260707.07.00")
-        .header(
-            "user-agent",
-            "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-        )
+        .header("x-youtube-client-name", "101")
+        .header("x-youtube-client-version", "1.02")
+        .header("user-agent", MEDIA_UA)
         .header("content-type", "application/json");
     if let Some((_, sid)) = cookies
         .iter()
@@ -209,19 +179,50 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
             .header("authorization", format!("SAPISIDHASH {now}_{hash}"))
             .header("x-origin", WEB);
     }
-    let body = json!({"videoId":id,"context":{"client":{"clientName":"TVHTML5","clientVersion":"7.20260707.07.00"}},"playbackContext":{"contentPlaybackContext":{"signatureTimestamp":sts}}});
-    let tv: Value =
+    let body = json!({"videoId":id,"context":{"client":{"clientName":"VISIONOS","clientVersion":"1.02","deviceMake":"Apple","deviceModel":"RealityDevice17,1","osName":"visionOS","osVersion":"26.5.23O471","userAgent":MEDIA_UA}}});
+    let player: Value =
         serde_json::from_str(&fetch(req.body(body.to_string())).await?).context("player json")?;
-    let mut items = tracks(&tv);
+    let mut items = tracks(&player);
     eprintln!(
-        "native tracks tv={} web={}",
+        "native tracks={} status={}",
         items.len(),
-        tracks(&page).len()
+        player["playabilityStatus"]["status"]
     );
-    if items.is_empty() {
-        items = tracks(&page)
+    let ua = if items.is_empty() {
+        items = tracks(&page);
+        UA
+    } else {
+        MEDIA_UA
+    };
+    let needs_js = |t: &Track| t.sig.is_some() || field(t.url.query().unwrap_or(""), "n").is_some();
+    if std::env::var("ENABLE_BOA").as_deref() != Ok("1") {
+        items.retain(|t| !needs_js(t));
     }
-    ensure!(!items.is_empty(), "no media urls");
+    ensure!(!items.is_empty(), "no direct media");
+    let js = if items.iter().any(needs_js) {
+        let path = html
+            .split_once("/s/player/")
+            .context("player path")?
+            .1
+            .split_once("base.js")
+            .context("player file")?
+            .0;
+        ensure!(
+            path.len() < 160
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)),
+            "player path"
+        );
+        let js = fetch(
+            web.get(format!("{WEB}/s/player/{path}base.js"))
+                .header("user-agent", UA),
+        )
+        .await?;
+        js
+    } else {
+        String::new()
+    };
     let d = &page["videoDetails"];
     let mut subtitles = json!({});
     for cap in page
@@ -236,10 +237,10 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
             }
         }
     }
-    let mut result = json!({"title":d["title"],"duration":d["lengthSeconds"].as_str().and_then(|s|s.parse::<u64>().ok()),"thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),"subtitles":subtitles,"http_headers":{"User-Agent":UA}});
+    let mut result = json!({"title":d["title"],"duration":d["lengthSeconds"].as_str().and_then(|s|s.parse::<u64>().ok()),"thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),"subtitles":subtitles,"http_headers":{"User-Agent":ua}});
     drop(html);
     drop(page);
-    drop(tv);
+    drop(player);
     result["formats"] = Value::Array(
         tokio::task::spawn_blocking(move || solve(js, items))
             .await

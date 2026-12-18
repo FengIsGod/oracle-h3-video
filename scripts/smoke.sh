@@ -4,14 +4,14 @@ umask 077
 sha256sum -c SHA256SUMS
 chmod 700 video
 base=$PWD
-export PATH=$base/bin:$PATH TMPDIR=/dev/shm
+export TMPDIR=/dev/shm
 work=$(mktemp -d)
 cd "$work"
 if [[ ! -f "$1" ]]; then exit 1; fi
 openssl genpkey -algorithm ED25519 -outform DER -out key.der
 openssl req -new -x509 -key key.der -days 1 -subj /CN=localhost -addext 'subjectAltName=IP:127.0.0.1' -addext 'basicConstraints=critical,CA:FALSE' -outform DER -out cert.der
 export TOKEN=$(openssl rand -hex 32)
-KEY=$(openssl rand -hex 32) "$base/video" &
+KEY=$(openssl rand -hex 32) PATH=/nonexistent "$base/video" &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; rm -f cookies.enc cookies.new key.der cert.der part meta search; rmdir "$work"' EXIT
 sleep 1
@@ -28,9 +28,12 @@ for i in {1..5}; do
 done
 client PUT /v1/cookies "$1"
 client GET '/v1/search?q=rust' > search
-python3 -c 'import json; print("results",len(json.load(open("search"))))'
+grep -q '"id":' search
 client GET /v1/videos/jNQXAC9IVRw > meta
-id=$(python3 -c 'import json; f=json.load(open("meta"))["formats"];print(next(x["id"] for x in f if x["video"]!="none" and x["ext"]=="mp4"))')
+select_format(){
+  grep -oE '\{[^{}]*\}' meta | grep -E "$1" | grep -E "$2" | sed -nE 's/.*"id":"([0-9]+)".*/\1/p' | sed -n '1p'
+}
+id=$(select_format '"ext":"mp4"' '"video":"[^n]')
 echo format "$id"
 RANGE=bytes=0-65535 client GET "/v1/videos/jNQXAC9IVRw/streams/$id" > part
 wc -c part
@@ -39,7 +42,7 @@ test "$(stat -c %s part)" = 65536
 grep -a -q ftyp part
 grep -E 'VmRSS|VmHWM' /proc/$pid/status
 RANGE=bytes=32768-65535 client GET "/v1/videos/jNQXAC9IVRw/streams/$id" | cmp - <(tail -c 32768 part)
-audio=$(python3 -c 'import json; f=json.load(open("meta"))["formats"];print(next(x["id"] for x in f if x["audio"]!="none" and x["video"]=="none"))')
+audio=$(select_format '"video":"none"' '"audio":"[^n]')
 RANGE=bytes=0-16383 client GET "/v1/videos/jNQXAC9IVRw/streams/$audio" > part
 test "$(stat -c %s part)" = 16384
 file part
