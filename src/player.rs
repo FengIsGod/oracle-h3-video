@@ -20,11 +20,14 @@ fn program(js: &str) -> Result<String> {
         .context("split")?;
     let set = table.split('{').position(|x| x == "set").context("set")?;
     let decl = Regex::new(r"(?m)^([\w$]+(?:\.[\w$]+)?)=function\(")?;
+    let next = Regex::new(r"\};\n[\w$.]+=function\(")?;
     let funcs: HashMap<_, _> = decl
         .captures_iter(js)
         .filter_map(|c| {
             let tail = &js[c.get(0)?.start()..];
-            let end = tail.find("};\n")?;
+            let end = next
+                .find(&tail[..tail.floor_char_boundary(24000.min(tail.len()))])?
+                .start();
             Some((c.get(1)?.as_str(), &tail[..end + 2]))
         })
         .collect();
@@ -59,7 +62,12 @@ fn program(js: &str) -> Result<String> {
     let dep = Regex::new(r"(?:return |\bvar \w+=)([\w$.]+)(?:\[g\.d\[0\]\]|\(\w+\^)")?;
     let mut count = 0;
     for (n, f) in &funcs {
-        if f.contains("=g.D[") && f.contains("]%") && body.contains(*n) {
+        if f.contains("=g.D[")
+            && f.contains("]%")
+            && body
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '$' && c != '_')
+                .any(|t| t == *n)
+        {
             code.push_str(f);
             count += 1;
             for c in dep.captures_iter(f) {
@@ -83,14 +91,20 @@ pub fn transform(js: &str, values: Vec<String>) -> Result<HashMap<String, String
     let code = program(js)?;
     let mut cx = Context::default();
     cx.runtime_limits_mut().set_loop_iteration_limit(100000);
-    cx.eval(Source::from_bytes(&code))
-        .map_err(|_| anyhow::anyhow!("boa init"))?;
+    cx.eval(Source::from_bytes(&code)).map_err(|e| {
+        eprintln!("player init {e}");
+        anyhow::anyhow!("boa init")
+    })?;
     let mut result = HashMap::new();
     for n in values {
         let input = format!("transform({})", serde_json::to_string(&n)?);
-        let answer = cx
-            .eval(Source::from_bytes(&input))
-            .map_err(|_| anyhow::anyhow!("boa call"))?;
+        let answer = cx.eval(Source::from_bytes(&input)).map_err(|e| {
+            eprintln!(
+                "player invocation {:?}",
+                e.as_native().map(|e| e.kind.to_string())
+            );
+            anyhow::anyhow!("boa call")
+        })?;
         let value = answer
             .as_string()
             .context("output")?

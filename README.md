@@ -1,6 +1,6 @@
 # Oracle H3 Video
 
-Single-user experimental Rust server and CLI for YouTube. The CLI and server use HTTP/3 only. The native-extractor branch uses reqwest for YouTube requests, serde_json for metadata, and the Rust ytdlp-ejs library with only its embedded Boa feature for player JavaScript. It does not invoke yt-dlp, Deno or Python. No transcoding or media storage. No graphical player is included.
+Single-user experimental Rust server and CLI for YouTube. The CLI and server use HTTP/3 only. The native-extractor branch uses reqwest for YouTube requests, serde_json for metadata, and the Rust Boa engine with a limited player function set for player JavaScript. It does not invoke yt-dlp, Deno or Python. No transcoding or media storage. No graphical player is included.
 
 ## Build and test
 
