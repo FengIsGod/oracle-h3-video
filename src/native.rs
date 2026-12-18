@@ -78,16 +78,16 @@ fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
         if let Some(s) = &t.sig {
             queries.push(format!("sig:{s}"))
         }
-        if let Some(n) = field(t.url.query().unwrap_or(""), "n") {
+        if let Some(n) = field(t.url.query().unwrap_or(""), "n").filter(|_| !js.is_empty()) {
             queries.push(format!("n:{n}"))
         }
     }
     queries.sort();
     queries.dedup();
     let mut answers = HashMap::new();
-    if !queries.is_empty() {
+    if !queries.is_empty() && !js.is_empty() {
         let JsChallengeOutput::Result { responses, .. } =
-            ytdlp_ejs::run(js, RuntimeType::Boa, queries).context("boa")?
+            ytdlp_ejs::run(js.clone(), RuntimeType::Boa, queries).context("boa")?
         else {
             anyhow::bail!("player parse")
         };
@@ -103,7 +103,7 @@ fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
             let Some(val) = answers.get(&s) else { continue };
             t.url.query_pairs_mut().append_pair(&t.sp, val);
         }
-        if let Some(n) = field(t.url.query().unwrap_or(""), "n") {
+        if let Some(n) = field(t.url.query().unwrap_or(""), "n").filter(|_| !js.is_empty()) {
             let Some(val) = answers.get(&n) else { continue };
             let pairs: Vec<_> = t
                 .url
@@ -161,13 +161,37 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
     ensure!(super::valid(id), "id");
     let html = fetch(get(target)).await?;
     let page = embedded(&html, "ytInitialPlayerResponse = ")?;
-    const MEDIA_UA:&str="Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+    const MEDIA_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+    let version = html
+        .split_once("/s/player/")
+        .context("version")?
+        .1
+        .split('/')
+        .next()
+        .context("version")?;
+    ensure!(
+        version.len() == 8 && version.bytes().all(|b| b.is_ascii_hexdigit()),
+        "version"
+    );
+    let js = fetch(web.get(format!(
+        "{WEB}/s/player/{version}/player_ias_tcl.vflset/en_US/base.js"
+    )))
+    .await?;
+    let sts = js
+        .split_once("signatureTimestamp:")
+        .and_then(|(_, s)| {
+            s.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .context("timestamp")?;
     let mut req = web
         .post(format!("{WEB}/youtubei/v1/player"))
         .header("cookie", &header)
         .header("origin", WEB)
-        .header("x-youtube-client-name", "101")
-        .header("x-youtube-client-version", "1.02")
+        .header("x-youtube-client-name", "7")
+        .header("x-youtube-client-version", "5.20260707")
         .header("user-agent", MEDIA_UA)
         .header("content-type", "application/json");
     if let Some((_, sid)) = cookies
@@ -179,7 +203,7 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
             .header("authorization", format!("SAPISIDHASH {now}_{hash}"))
             .header("x-origin", WEB);
     }
-    let body = json!({"videoId":id,"context":{"client":{"clientName":"VISIONOS","clientVersion":"1.02","deviceMake":"Apple","deviceModel":"RealityDevice17,1","osName":"visionOS","osVersion":"26.5.23O471","userAgent":MEDIA_UA}}});
+    let body = json!({"videoId":id,"context":{"client":{"clientName":"TVHTML5","clientVersion":"5.20260707","userAgent":MEDIA_UA}},"playbackContext":{"contentPlaybackContext":{"signatureTimestamp":sts}}});
     let player: Value =
         serde_json::from_str(&fetch(req.body(body.to_string())).await?).context("player json")?;
     let mut items = tracks(&player);
@@ -194,35 +218,17 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
     } else {
         MEDIA_UA
     };
-    let needs_js = |t: &Track| t.sig.is_some() || field(t.url.query().unwrap_or(""), "n").is_some();
-    if std::env::var("ENABLE_BOA").as_deref() != Ok("1") {
-        items.retain(|t| !needs_js(t));
-    }
-    ensure!(!items.is_empty(), "no direct media");
-    let js = if items.iter().any(needs_js) {
-        let path = html
-            .split_once("/s/player/")
-            .context("player path")?
-            .1
-            .split_once("base.js")
-            .context("player file")?
-            .0;
-        ensure!(
-            path.len() < 160
-                && path
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)),
-            "player path"
-        );
-        let js = fetch(
-            web.get(format!("{WEB}/s/player/{path}base.js"))
-                .header("user-agent", UA),
-        )
-        .await?;
+    eprintln!(
+        "ciphered tracks={}",
+        items.iter().filter(|t| t.sig.is_some()).count()
+    );
+    let js = if std::env::var("ENABLE_BOA").as_deref() == Ok("1") {
         js
     } else {
+        items.retain(|t| t.sig.is_none());
         String::new()
     };
+    ensure!(!items.is_empty(), "no direct media");
     let d = &page["videoDetails"];
     let mut subtitles = json!({});
     for cap in page
