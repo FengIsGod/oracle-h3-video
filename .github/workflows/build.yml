@@ -13,8 +13,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo test
-      - run: cargo build --release
+      - run: cargo test --locked
+      - run: cargo build --locked --release
       - run: |
           mkdir dist
           cp Cargo.lock target/release/video dist/

@@ -12,7 +12,7 @@ type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 struct State {
     token: String,
     key: Cipher,
-    lock: Mutex<()>,
+    lock: Mutex<Option<(String, std::time::Instant, Arc<Value>)>>,
     web: reqwest::Client,
 }
 fn valid(id: &str) -> bool {
@@ -107,12 +107,13 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
     {
         return reply(&mut s, 401, json!("unauthorized")).await;
     }
-    let guard = a.lock.lock().await;
+    let mut guard = a.lock.lock().await;
     if p == "/v1/cookies" {
         match r.method().as_str() {
             "DELETE" => {
                 if std::path::Path::new("cookies.enc").exists() {
                     fs::remove_file("cookies.enc")?;
+                    *guard = None;
                 }
             }
             "PUT" => {
@@ -126,7 +127,7 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
                 let Ok(j) = jar(&data) else {
                     return reply(&mut s, 400, json!("invalid jar")).await;
                 };
-                if a.extract(&j, "https://www.youtube.com/watch?v=BaW_jenozKc")
+                if a.extract(&j, "https://www.youtube.com/watch?v=jNQXAC9IVRw")
                     .await
                     .is_err()
                 {
@@ -137,6 +138,7 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
                 enc.extend(a.key.encrypt(&n, j.as_slice()).unwrap());
                 fs::write("cookies.new", enc)?;
                 fs::rename("cookies.new", "cookies.enc")?;
+                *guard = None;
             }
             "GET" => (),
             _ => return reply(&mut s, 405, json!("method")).await,
@@ -166,8 +168,18 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
         }
         _ => return reply(&mut s, 404, json!("unknown route")).await,
     };
-    let Ok(v) = a.extract(&data, &target).await else {
-        return reply(&mut s, 502, json!("extraction failed")).await;
+    let v = match guard.as_ref() {
+        Some((k, t, v)) if k == &target && t.elapsed() < Duration::from_secs(180) => v.clone(),
+        _ => {
+            let Ok(v) = a.extract(&data, &target).await else {
+                return reply(&mut s, 502, json!("extraction failed")).await;
+            };
+            let v = Arc::new(v);
+            if !target.starts_with("ytsearch") {
+                *guard = Some((target, std::time::Instant::now(), v.clone()));
+            }
+            v
+        }
     };
     drop(guard);
     let list = |key: &str| v[key].as_array().into_iter().flatten().collect::<Vec<_>>();
@@ -239,6 +251,7 @@ async fn main() -> Result<()> {
     if args.len() > 1 {
         let c = reqwest::Client::builder()
             .http3_prior_knowledge()
+            .http3_max_idle_timeout(Duration::from_secs(100))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .add_root_certificate(reqwest::Certificate::from_der(&cert)?)
@@ -275,7 +288,7 @@ async fn main() -> Result<()> {
         token: format!("Bearer {token}"),
         key: Cipher::new_from_slice(&hex::decode(env::var("KEY")?)?)
             .map_err(|_| anyhow::anyhow!("invalid key"))?,
-        lock: Mutex::new(()),
+        lock: Mutex::new(None),
         web: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .read_timeout(Duration::from_secs(30))
@@ -288,9 +301,12 @@ async fn main() -> Result<()> {
             rustls::pki_types::PrivatePkcs8KeyDer::from(fs::read("key.der")?).into(),
         )?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let cfg = quinn::ServerConfig::with_crypto(Arc::new(
+    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
     ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(100).try_into()?));
+    cfg.transport_config(Arc::new(transport));
     let ep = quinn::Endpoint::server(
         cfg,
         env::var("BIND")
@@ -319,7 +335,7 @@ async fn main() -> Result<()> {
 }
 #[test]
 fn checks() {
-    assert!(valid("BaW_jenozKc"));
+    assert!(valid("jNQXAC9IVRw"));
     assert!(!valid("../"));
     assert!(!allowed("https://evilgooglevideo.com/"));
     assert!(jar(b"garbage").is_err());
