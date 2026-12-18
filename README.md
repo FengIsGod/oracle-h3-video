@@ -46,3 +46,11 @@ For an optional independent baseline only, scripts/reference.sh expects the upst
 
 The smoke test checks HTTP/3 error responses, uploads a Cookie jar, searches, and verifies short audio and video ranges plus a byte-exact seek on two public videos. Use cgroup memory.peak and memory.events from the running test. An unavailable public video can invalidate the test.
 435cda77cc87bd4df3c06fed659dd48f46e3a9251a94421f793f085bd2cafbc4  native-player.js
+
+## River for iOS
+
+The [iOS client](https://github.com/FengIsGod/river-ios) uses this branch's authenticated `GET /v1/videos/{id}/playback` endpoint. The response includes title, duration, height and tracks. Each track has a decimal string id, a positive length in bytes and a Boolean audio flag. One track represents a combined MP4. Two tracks represent H.264 video and AAC audio. The default selects the highest AVC resolution up to 1080p. An incompatible format set gives HTTP 422.
+
+The client uses `GET /v1/videos/{id}/streams/{format}` with bounded Range requests and checks HTTP/3, status 206, Content-Range and byte count. Media URLs and YouTube credentials stay on the server after import.
+
+Run `bash scripts/profile.sh 127.0.0.1:8443` in the service directory with TOKEN exported and cert.der matching the host. Transfer River.profile.json privately and remove it after import. It grants the same administrator privileges as TOKEN. Never publish this file. A loopback address works only on the same host. An isolated Oracle loopback service is unreachable from an iPhone without a private UDP path.
