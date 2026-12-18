@@ -1,3 +1,4 @@
+mod native;
 use anyhow::{ensure, Result};
 use bytes::{Buf, Bytes};
 use chacha20poly1305::{
@@ -7,7 +8,7 @@ use chacha20poly1305::{
 use http::{Request, Response};
 use serde_json::{json, Value};
 use std::{env, fs, sync::Arc, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
+use tokio::{io::AsyncWriteExt, sync::Mutex};
 type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 struct State {
     token: String,
@@ -59,31 +60,19 @@ impl State {
             .map_err(|_| anyhow::anyhow!("cookie authentication failed"))
     }
     async fn extract(&self, data: &[u8], target: &str) -> Result<Value> {
-        let mut file = tempfile::NamedTempFile::new_in(env::var("TMPDIR")?)?;
-        std::io::Write::write_all(&mut file, data)?;
-        let mut cmd = Command::new("yt-dlp");
-        cmd.env_remove("TOKEN")
-            .env_remove("KEY")
-            .kill_on_drop(true)
-            .args([
-                "--ignore-config",
-                "--no-cache-dir",
-                "--no-playlist",
-                "--socket-timeout",
-                "10",
-                "--retries",
-                "1",
-                "--dump-single-json",
-                "--cookies",
-            ])
-            .arg(file.path());
-        if target.starts_with("ytsearch") {
-            cmd.arg("--flat-playlist");
-        }
-        let r = tokio::time::timeout(Duration::from_secs(60), cmd.arg("--").arg(target).output())
-            .await??;
-        ensure!(r.status.success());
-        Ok(serde_json::from_slice(&r.stdout)?)
+        native::resolve(&self.web, data, target).await.map_err(|e| {
+            eprintln!(
+                "native stage: {}",
+                e.to_string()
+                    .split(':')
+                    .next()
+                    .unwrap_or("unknown")
+                    .chars()
+                    .take(24)
+                    .collect::<String>()
+            );
+            e
+        })
     }
 }
 async fn reply(s: &mut Stream, status: u16, v: Value) -> Result<()> {
