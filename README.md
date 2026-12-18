@@ -4,7 +4,7 @@ Single-user experimental Rust server and CLI for YouTube. The CLI and server use
 
 ## Build and test
 
-Push to GitHub. The build workflow runs Rust tests and builds Linux x86_64 on Ubuntu 24.04. Download the linux artifact to a workstation with gh run download RUN_ID -n linux -D dist, check SHA256SUMS inside dist and copy video, SHA256SUMS and scripts/smoke.sh to the test host. No local compilation is needed.
+Push to GitHub. The build workflow runs Rust tests and builds Linux x86_64 on Ubuntu 24.04. Download the linux artifact to a workstation with gh run download RUN_ID -n linux -D dist, check SHA256SUMS inside dist and copy video, parity, SHA256SUMS and scripts/smoke.sh to the test host. No local compilation is needed.
 
 On an isolated Linux test account, run the following from the directory with a private, absolute Netscape Cookie file path. The test uses a temporary identity and sends real requests to YouTube.
 
@@ -28,3 +28,21 @@ RANGE=bytes=0-65535 ./video GET /v1/videos/jNQXAC9IVRw/streams/FORMAT_ID > sampl
 ```
 
 One token grants all permissions. Cookies are filtered to YouTube, encrypted at rest with ChaCha20-Poly1305 and decrypted in memory for native requests. Upload probes a public video before replacing the jar. Success indicates extraction works, not proof of account identity. A probe can fail when a video becomes unavailable. Status reports local configuration only. The extractor runs one job at a time. The last video is cached in RAM for three minutes. Only direct HTTPS formats and manual VTT subtitles are targeted. No redirect following, live manifests, automatic token refresh, multi-user isolation or fallback to TCP. Keep on loopback during testing.
+
+## Compatibility checks
+
+The TV player request follows [yt-dlp 2026.12.12](https://github.com/yt-dlp/yt-dlp/tree/2026.12.12/yt_dlp/extractor/youtube). The Rust adapter follows the pool matching, URL construction and result validation in [EJS 0.9.0](https://github.com/yt-dlp/ejs/tree/0.9.0/src/yt/solver) and yt-dlp's challenge director. Both upstream projects publish this code under the Unlicense. Deno 2.9.9 is used only as an independent reference. The server uses Boa with a reduced set of player functions. It targets the tested player layout and does not implement the complete EJS AST visitor. New player layouts, account verification requirements, or protected formats may fail.
+
+Run the parity binary on the test host against the public script used for the three synthetic inputs. No account data is involved. The script is not redistributed.
+
+```sh
+curl -fsSL https://www.youtube.com/s/player/32ecd6ef/player_ias_tcl.vflset/en_US/base.js -o native-player.js
+sha256sum native-player.js
+chmod 700 parity
+./parity native-player.js
+```
+
+For an optional independent baseline only, scripts/reference.sh expects the upstream yt-dlp zipapp with bundled EJS and Deno under ~/oracle-h3-video/bin. Supply the player as a JSON string on stdin, e.g. `jq -Rs . native-player.js | bash scripts/reference.sh`. Never pass Cookie files. The service and smoke test do not use this script.
+
+The smoke test checks HTTP/3 error responses, uploads a Cookie jar, searches, and verifies short audio and video ranges plus a byte-exact seek on two public videos. Use cgroup memory.peak and memory.events from the running test. An unavailable public video can invalidate the test.
+435cda77cc87bd4df3c06fed659dd48f46e3a9251a94421f793f085bd2cafbc4  native-player.js

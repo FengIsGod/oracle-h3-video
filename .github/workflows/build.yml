@@ -14,10 +14,10 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo test --locked
-      - run: cargo build --locked
+      - run: cargo build --release --locked
       - run: |
           mkdir dist
-          cp Cargo.lock target/debug/video target/debug/parity dist/
+          cp Cargo.lock target/release/video target/release/parity dist/
           cd dist
           sha256sum video parity > SHA256SUMS
       - uses: actions/upload-artifact@v4
