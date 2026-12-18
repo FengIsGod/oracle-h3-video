@@ -100,6 +100,14 @@ async fn reply(s: &mut Stream, status: u16, v: Value) -> Result<()> {
 }
 async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
     let p = r.uri().path();
+    // Consume the request FIN before replying on bodyless streams.
+    if r.method() != "PUT"
+        && tokio::time::timeout(Duration::from_secs(5), s.recv_data())
+            .await??
+            .is_some()
+    {
+        return reply(&mut s, 400, json!("unexpected body")).await;
+    }
     if r.headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -118,7 +126,9 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
             }
             "PUT" => {
                 let mut data = vec![];
-                while let Some(mut b) = s.recv_data().await? {
+                while let Some(mut b) =
+                    tokio::time::timeout(Duration::from_secs(5), s.recv_data()).await??
+                {
                     if data.len() + b.remaining() > 262144 {
                         return reply(&mut s, 413, json!("too large")).await;
                     }

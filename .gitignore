@@ -1,0 +1,7 @@
+target/
+dist/
+*.der
+*.enc
+*.new
+*.txt
+.env*

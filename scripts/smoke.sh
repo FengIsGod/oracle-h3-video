@@ -18,8 +18,14 @@ sleep 1
 kill -0 "$pid"
 client(){ timeout 85 "$base/video" "$@"; echo >&2; }
 client GET /v1/cookies
-if TOKEN=$(openssl rand -hex 32) "$base/video" GET /v1/cookies; then exit 2; fi
-if "$base/video" GET /v1/videos/jNQXAC9IVRw; then exit 3; fi
+if TOKEN=$(openssl rand -hex 32) "$base/video" GET /v1/cookies > part 2>meta; then exit 2; fi
+grep 'HTTP/3.0 401' meta
+grep -q unauthorized part
+for i in {1..5}; do
+  if "$base/video" GET /v1/videos/jNQXAC9IVRw > part 2>meta; then exit 3; fi
+  grep 'HTTP/3.0 428' meta
+  grep -q 'cookies required' part
+done
 client PUT /v1/cookies "$1"
 client GET '/v1/search?q=rust' > search
 python3 -c 'import json; print("results",len(json.load(open("search"))))'
@@ -32,3 +38,13 @@ file part
 test "$(stat -c %s part)" = 65536
 grep -a -q ftyp part
 grep -E 'VmRSS|VmHWM' /proc/$pid/status
+RANGE=bytes=32768-65535 client GET "/v1/videos/jNQXAC9IVRw/streams/$id" | cmp - <(tail -c 32768 part)
+audio=$(python3 -c 'import json; f=json.load(open("meta"))["formats"];print(next(x["id"] for x in f if x["audio"]!="none" and x["video"]=="none"))')
+RANGE=bytes=0-16383 client GET "/v1/videos/jNQXAC9IVRw/streams/$audio" > part
+test "$(stat -c %s part)" = 16384
+file part
+client DELETE /v1/cookies
+cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak"
+cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+cat "$cg/memory.events" "$cg/memory.pressure"
+grep oom_kill /proc/vmstat
