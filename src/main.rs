@@ -1,1 +1,326 @@
-fn main(){}
+use anyhow::{ensure, Result};
+use bytes::{Buf, Bytes};
+use chacha20poly1305::{
+    aead::{Aead, OsRng},
+    AeadCore, ChaCha20Poly1305 as Cipher, KeyInit,
+};
+use http::{Request, Response};
+use serde_json::{json, Value};
+use std::{env, fs, sync::Arc, time::Duration};
+use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
+type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+struct State {
+    token: String,
+    key: Cipher,
+    lock: Mutex<()>,
+    web: reqwest::Client,
+}
+fn valid(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|x| x.is_ascii_alphanumeric() || b"-_".contains(&x))
+}
+fn allowed(link: &str) -> bool {
+    url::Url::parse(link).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some_and(|h| {
+                [".googlevideo.com", ".ytimg.com", ".youtube.com"]
+                    .iter()
+                    .any(|d| h.ends_with(d))
+            })
+    })
+}
+fn jar(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    for line in std::str::from_utf8(data)?.lines() {
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() == 7
+            && matches!(
+                fields[0],
+                ".youtube.com" | "youtube.com" | "www.youtube.com"
+            )
+            && !fields[6].is_empty()
+        {
+            out.push_str(line);
+            out.push('\n')
+        }
+    }
+    ensure!(out.lines().count() > 1);
+    Ok(out.into_bytes())
+}
+impl State {
+    fn read(&self) -> Result<Vec<u8>> {
+        let b = fs::read("cookies.enc")?;
+        ensure!(b.len() > 12);
+        self.key
+            .decrypt((&b[..12]).into(), &b[12..])
+            .map_err(|_| anyhow::anyhow!("cookie authentication failed"))
+    }
+    async fn extract(&self, data: &[u8], target: &str) -> Result<Value> {
+        let mut file = tempfile::NamedTempFile::new_in(env::var("TMPDIR")?)?;
+        std::io::Write::write_all(&mut file, data)?;
+        let mut cmd = Command::new("yt-dlp");
+        cmd.env_remove("TOKEN")
+            .env_remove("KEY")
+            .kill_on_drop(true)
+            .args([
+                "--ignore-config",
+                "--no-cache-dir",
+                "--no-playlist",
+                "--socket-timeout",
+                "10",
+                "--retries",
+                "1",
+                "--dump-single-json",
+                "--cookies",
+            ])
+            .arg(file.path());
+        if target.starts_with("ytsearch") {
+            cmd.arg("--flat-playlist");
+        }
+        let r = tokio::time::timeout(Duration::from_secs(60), cmd.arg("--").arg(target).output())
+            .await??;
+        ensure!(r.status.success());
+        Ok(serde_json::from_slice(&r.stdout)?)
+    }
+}
+async fn reply(s: &mut Stream, status: u16, v: Value) -> Result<()> {
+    s.send_response(
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(())?,
+    )
+    .await?;
+    s.send_data(Bytes::from(v.to_string())).await?;
+    s.finish().await?;
+    Ok(())
+}
+async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
+    let p = r.uri().path();
+    if r.headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        != Some(a.token.as_str())
+    {
+        return reply(&mut s, 401, json!("unauthorized")).await;
+    }
+    let guard = a.lock.lock().await;
+    if p == "/v1/cookies" {
+        match r.method().as_str() {
+            "DELETE" => {
+                if std::path::Path::new("cookies.enc").exists() {
+                    fs::remove_file("cookies.enc")?;
+                }
+            }
+            "PUT" => {
+                let mut data = vec![];
+                while let Some(mut b) = s.recv_data().await? {
+                    if data.len() + b.remaining() > 262144 {
+                        return reply(&mut s, 413, json!("too large")).await;
+                    }
+                    data.extend_from_slice(&b.copy_to_bytes(b.remaining()));
+                }
+                let Ok(j) = jar(&data) else {
+                    return reply(&mut s, 400, json!("invalid jar")).await;
+                };
+                if a.extract(&j, "https://www.youtube.com/watch?v=BaW_jenozKc")
+                    .await
+                    .is_err()
+                {
+                    return reply(&mut s, 422, json!("probe failed")).await;
+                }
+                let n = Cipher::generate_nonce(&mut OsRng);
+                let mut enc = n.to_vec();
+                enc.extend(a.key.encrypt(&n, j.as_slice()).unwrap());
+                fs::write("cookies.new", enc)?;
+                fs::rename("cookies.new", "cookies.enc")?;
+            }
+            "GET" => (),
+            _ => return reply(&mut s, 405, json!("method")).await,
+        }
+        return reply(&mut s, 200, json!({"configured":a.read().is_ok()})).await;
+    }
+    if r.method() != "GET" {
+        return reply(&mut s, 405, json!("method")).await;
+    }
+    let Ok(data) = a.read() else {
+        return reply(&mut s, 428, json!("cookies required")).await;
+    };
+    let parts: Vec<_> = p.split('/').collect();
+    let target = match parts.as_slice() {
+        ["", "v1", "search"] => {
+            let q = url::form_urlencoded::parse(r.uri().query().unwrap_or("").as_bytes())
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.to_string())
+                .unwrap_or_default();
+            if q.is_empty() || q.len() > 256 {
+                return reply(&mut s, 400, json!("invalid query")).await;
+            }
+            format!("ytsearch10:{q}")
+        }
+        ["", "v1", "videos", id, ..] if valid(id) => {
+            format!("https://www.youtube.com/watch?v={id}")
+        }
+        _ => return reply(&mut s, 404, json!("unknown route")).await,
+    };
+    let Ok(v) = a.extract(&data, &target).await else {
+        return reply(&mut s, 502, json!("extraction failed")).await;
+    };
+    drop(guard);
+    let list = |key: &str| v[key].as_array().into_iter().flatten().collect::<Vec<_>>();
+    if p == "/v1/search" {
+        return reply(
+            &mut s,
+            200,
+            Value::Array(
+                list("entries")
+                    .iter()
+                    .map(|x| json!({"id":x["id"],"title":x["title"]}))
+                    .collect(),
+            ),
+        )
+        .await;
+    }
+    let formats = list("formats");
+    let link=match parts.as_slice(){
+[_,_,_,_]=>return reply(&mut s,200,json!({"title":v["title"],"duration":v["duration"],"formats":formats.iter().filter(|x|x["protocol"]=="https").map(|x|json!({"id":x["format_id"],"video":x["vcodec"],"audio":x["acodec"],"height":x["height"],"ext":x["ext"]})).collect::<Vec<_>>()})).await,
+[_,_,_,_,"streams",id]=>formats.iter().find(|x|x["format_id"].as_str()==Some(*id)).and_then(|x|x["url"].as_str()),
+[_,_,_,_,"thumbnail"]=>v["thumbnail"].as_str(),
+[_,_,_,_,"captions",lang]=>v["subtitles"][*lang].as_array().and_then(|xs|xs.iter().find(|x|x["ext"]=="vtt")).and_then(|x|x["url"].as_str()),
+_=>None};
+    let Some(link) = link.filter(|l| allowed(l)) else {
+        return reply(&mut s, 404, json!("not found")).await;
+    };
+    let mut req = a.web.get(link);
+    if let Some(ua) = v["http_headers"]["User-Agent"].as_str() {
+        req = req.header("user-agent", ua)
+    }
+    if let Some(range) = r.headers().get("range") {
+        req = req.header("range", range)
+    }
+    let Ok(mut upstream) = req.send().await else {
+        return reply(&mut s, 502, json!("upstream error")).await;
+    };
+    if !upstream.status().is_success() {
+        return reply(&mut s, 502, json!({"upstream":upstream.status().as_u16()})).await;
+    }
+    let mut res = Response::builder().status(upstream.status());
+    for k in [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+    ] {
+        if let Some(h) = upstream.headers().get(k) {
+            res = res.header(k, h)
+        }
+    }
+    s.send_response(res.body(())?).await?;
+    while let Some(b) = upstream
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("stream interrupted"))?
+    {
+        s.send_data(b).await?
+    }
+    s.finish().await?;
+    Ok(())
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let token = env::var("TOKEN")?;
+    ensure!(token.len() >= 32);
+    let cert = fs::read("cert.der")?;
+    let args: Vec<_> = env::args().collect();
+    if args.len() > 1 {
+        let c = reqwest::Client::builder()
+            .http3_prior_knowledge()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(reqwest::Certificate::from_der(&cert)?)
+            .build()?;
+        let mut req = c
+            .request(
+                args[1].parse()?,
+                format!(
+                    "https://{}{}",
+                    env::var("HOST").unwrap_or("127.0.0.1:8443".into()),
+                    args[2]
+                ),
+            )
+            .version(http::Version::HTTP_3)
+            .bearer_auth(token);
+        if args[1] == "PUT" {
+            req = req.body(fs::read(&args[3])?)
+        }
+        if let Ok(range) = env::var("RANGE") {
+            req = req.header("range", range)
+        }
+        let mut res = req.send().await?;
+        eprintln!("{:?} {}", res.version(), res.status());
+        ensure!(res.version() == http::Version::HTTP_3);
+        let mut out = tokio::io::stdout();
+        while let Some(b) = res.chunk().await? {
+            out.write_all(&b).await?
+        }
+        out.flush().await?;
+        ensure!(res.status().is_success());
+        return Ok(());
+    }
+    let a = Arc::new(State {
+        token: format!("Bearer {token}"),
+        key: Cipher::new_from_slice(&hex::decode(env::var("KEY")?)?)
+            .map_err(|_| anyhow::anyhow!("invalid key"))?,
+        lock: Mutex::new(()),
+        web: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .read_timeout(Duration::from_secs(30))
+            .build()?,
+    });
+    let mut tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.into()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(fs::read("key.der")?).into(),
+        )?;
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let cfg = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
+    ));
+    let ep = quinn::Endpoint::server(
+        cfg,
+        env::var("BIND")
+            .unwrap_or("127.0.0.1:8443".into())
+            .parse()?,
+    )?;
+    while let Some(incoming) = ep.accept().await {
+        let a = a.clone();
+        tokio::spawn(async move {
+            let Ok(conn) = incoming.await else { return };
+            let Ok(mut c) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+            else {
+                return;
+            };
+            while let Ok(Some(resolver)) = c.accept().await {
+                let a = a.clone();
+                tokio::spawn(async move {
+                    if let Ok((r, s)) = resolver.resolve_request().await {
+                        let _ = handle(a, r, s).await;
+                    }
+                });
+            }
+        });
+    }
+    Ok(())
+}
+#[test]
+fn checks() {
+    assert!(valid("BaW_jenozKc"));
+    assert!(!valid("../"));
+    assert!(!allowed("https://evilgooglevideo.com/"));
+    assert!(jar(b"garbage").is_err());
+}
