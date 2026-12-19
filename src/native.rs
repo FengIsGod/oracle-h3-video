@@ -306,6 +306,7 @@ fn restrict_player_version() {
 }
 pub async fn resolve(
     state: &super::State,
+    media: &super::Media,
     data: &[u8],
     target: &str,
     linux: bool,
@@ -400,7 +401,7 @@ pub async fn resolve(
     }
     base["formats"] = Value::Array(formats);
     base["http_headers"] = json!({"User-Agent":UA});
-    let playback = crate::playback::manifest(state, &mut base, linux)
+    let playback = crate::playback::manifest(media, &mut base, linux)
         .await
         .map_err(|_| NoSource(base["web_availability"].clone()))?;
     eprintln!(
