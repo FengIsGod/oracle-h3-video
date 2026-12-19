@@ -92,6 +92,7 @@ where
     Fut: Future<Output = Option<u64>>,
 {
     let (videos, audio) = ranked(formats, linux);
+    eprintln!("candidates video={} audio={}", videos.len(), audio.len());
     let mut audio_pick = None;
     let mut checked = audio.is_empty();
     for i in videos {
@@ -131,10 +132,23 @@ pub async fn manifest(a: &State, v: &mut Value, linux: bool) -> Result<Value> {
     let picks = select(formats, linux, |i| {
         let t = &formats[i];
         async move {
-            tokio::time::timeout(Duration::from_secs(4), length(a, t))
+            let start = std::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(4), length(a, t))
                 .await
-                .ok()?
-                .ok()
+                .context("timeout")
+                .and_then(|r| r);
+            // Never log error chains: reqwest errors may include signed URLs.
+            eprintln!(
+                "probe source={} itag={} ms={} result={}",
+                t["source"],
+                t["format_id"],
+                start.elapsed().as_millis(),
+                match &result {
+                    Ok(_) => "ok".to_string(),
+                    Err(e) => e.to_string(),
+                }
+            );
+            result.ok()
         }
     })
     .await
