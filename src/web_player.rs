@@ -30,7 +30,7 @@ fn evaluate(input: String) -> Result<Value> {
     let out = ctx.with(|cx| -> Result<String> {
         cx.eval::<(), _>(BUNDLE).context("web bundle")?;
         cx.globals().set("inputJson", input).context("web input")?;
-        cx.eval::<String, _>("JSON.stringify(jsc.default(JSON.parse(inputJson)).responses)")
+        cx.eval::<String, _>("JSON.stringify(jsc.default(JSON.parse(inputJson)))")
             .map_err(|_| {
                 let exc = cx.catch();
                 let message = exc
@@ -51,13 +51,18 @@ fn evaluate(input: String) -> Result<Value> {
     })?;
     Ok(serde_json::from_str(&out)?)
 }
-pub fn transform(js: &str, ns: Vec<String>, sigs: Vec<String>) -> Result<(Answers, Answers)> {
-    let out = evaluate(
-        json!({"type":"player","player":js,"requests":[
-            {"type":"n","challenges":ns},{"type":"sig","challenges":sigs}
-        ]})
-        .to_string(),
-    )?;
+pub fn transform(
+    script: &crate::scripts::Script,
+    ns: Vec<String>,
+    sigs: Vec<String>,
+) -> Result<(Answers, Answers)> {
+    let mut input = match script.prepared.get() {
+        Some(source) => json!({"type":"preprocessed","preprocessed_player":source}),
+        None => json!({"type":"player","player":script.text,"output_preprocessed":true}),
+    };
+    input["requests"] = json!([{"type":"n","challenges":ns},{"type":"sig","challenges":sigs}]);
+    let mut output = evaluate(input.to_string())?;
+    let out = &output["responses"];
     let read = |idx: usize, values: Vec<String>| -> Result<Answers> {
         let mut map = Answers::new();
         for value in values {
@@ -74,11 +79,17 @@ pub fn transform(js: &str, ns: Vec<String>, sigs: Vec<String>) -> Result<(Answer
         }
         Ok(map)
     };
-    Ok((read(0, ns)?, read(1, sigs)?))
+    let answers = (read(0, ns)?, read(1, sigs)?);
+    if let Value::String(source) = output["preprocessed_player"].take() {
+        if source.len() <= 8 * 1024 * 1024 {
+            let _ = script.prepared.set(source);
+        }
+    }
+    Ok(answers)
 }
 #[test]
 fn malformed_input_cannot_produce_tracks() {
-    assert!(transform("invalid", vec!["example".into()], vec![]).is_err());
+    assert!(evaluate(r#"{"type":"player","player":"invalid","requests":[]}"#.into()).is_err());
 }
 
 #[test]

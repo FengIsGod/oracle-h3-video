@@ -87,3 +87,20 @@ file type box, and uses the observed total sizes in the playback manifest.
 Only verified results enter the cache. A failed probe can reduce the available
 resolution. WEB extraction can temporarily use more memory than TV extraction.
 The systemd service imposes a 352 MiB ceiling for the whole process.
+
+## Startup and track selection
+
+After a fresh login check, the server runs TV and WEB concurrently and
+ranks verified tracks by height (up to 1080p AVC). Split MP4 and AAC are
+probed concurrently. Prefer default audio and higher bitrates, then try
+lower renditions if a probe fails. With direct WEB media available the TV
+request has four seconds. A TV timeout or 403 starts a two-minute cooldown.
+A page that lists only SABR adaptive metadata cannot supply direct HD ranges
+through this API. The combined MP4 can still be used when available.
+
+Keep one public player script per variant in RAM for up to six hours.
+A different revision replaces the entry immediately. Also retain the WEB
+preprocessed script for that revision, without account data, media URLs or
+per-video results. The existing three-minute media cache is independent.
+The journal reports WEB preprocessing hits, extraction times and selected
+height. The server does not use yt-dlp or Deno at runtime.

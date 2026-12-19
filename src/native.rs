@@ -1,8 +1,13 @@
+use crate::scripts::Script;
 use anyhow::{ensure, Context, Result};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use url::Url;
 const WEB: &str = "https://www.youtube.com";
 const UA:&str="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -73,10 +78,10 @@ if !super::allowed(&raw){return None}
 let mime=x["mimeType"].as_str()?;
 let codec=mime.split('"').nth(1).unwrap_or("unknown");
 let audio=mime.starts_with("audio/");
-Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),sp:field(c,"sp").unwrap_or_else(||"signature".into()),meta:json!({"length":x["contentLength"].as_str().and_then(|s|s.parse::<u64>().ok()),"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
+Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),sp:field(c,"sp").unwrap_or_else(||"signature".into()),meta:json!({"bitrate":x["bitrate"],"fps":x["fps"],"default_audio":x.pointer("/audioTrack/audioIsDefault"),"length":x["contentLength"].as_str().and_then(|s|s.parse::<u64>().ok()),"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
 }).collect()
 }
-fn solve(js: String, items: Vec<Track>, web_track: bool) -> Result<Vec<Value>> {
+fn solve(js: Arc<Script>, items: Vec<Track>, web_track: bool) -> Result<Vec<Value>> {
     let mut ns: Vec<_> = items
         .iter()
         .filter_map(|t| field(t.url.query().unwrap_or(""), "n"))
@@ -87,12 +92,11 @@ fn solve(js: String, items: Vec<Track>, web_track: bool) -> Result<Vec<Value>> {
     let (answers, signatures) = if ns.is_empty() && sigs.is_empty() {
         (HashMap::new(), HashMap::new())
     } else {
-        let transform = if web_track {
-            crate::web_player::transform
+        if web_track {
+            crate::web_player::transform(&js, ns, sigs.into_iter().collect())?
         } else {
-            crate::player::transform
-        };
-        transform(&js, ns, sigs.into_iter().collect())?
+            crate::player::transform(&js.text, ns, sigs.into_iter().collect())?
+        }
     };
     let mut out = vec![];
     for mut t in items {
@@ -101,7 +105,7 @@ fn solve(js: String, items: Vec<Track>, web_track: bool) -> Result<Vec<Value>> {
                 .query_pairs_mut()
                 .append_pair(&t.sp, signatures.get(&sig).context("signature")?);
         }
-        if let Some(n) = field(t.url.query().unwrap_or(""), "n").filter(|_| !js.is_empty()) {
+        if let Some(n) = field(t.url.query().unwrap_or(""), "n").filter(|_| !js.text.is_empty()) {
             let Some(val) = answers.get(&n) else { continue };
             let pairs: Vec<_> = t
                 .url
@@ -199,9 +203,11 @@ pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<
         .strip_prefix("https://www.youtube.com/watch?v=")
         .context("target")?;
     ensure!(super::valid(id), "id");
+    let started = Instant::now();
     let html = fetch(get(target)).await?;
     ensure!(login_flag(&html)?, "login required");
     let page = embedded(&html, "ytInitialPlayerResponse = ")?;
+    let watch_ms = started.elapsed().as_millis();
     let version = html
         .split_once("/s/player/")
         .context("version")?
@@ -228,67 +234,136 @@ pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<
         }
     }
     let base = json!({"title":d["title"],"duration":d["lengthSeconds"].as_str().and_then(|s|s.parse::<u64>().ok()),"thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),"subtitles":subtitles});
-    // Try the higher-quality TV tracks first. Keep the signed-in WEB
-    // response available even if a TV format fails a real media read.
-    for web_track in [false, true] {
-        let source = if web_track { "WEB" } else { "TV" };
-        let candidate: Result<Value> = async {
-            let (js, items, ua) = if web_track {
-                ensure!(
-                    page["playabilityStatus"]["status"] == "OK"
-                        && page["videoDetails"]["videoId"] == id,
-                    "page not playable"
-                );
-                let items = tracks(&page);
-                ensure!(!items.is_empty(), "no web tracks");
-                let js = fetch(web.get(format!(
-                    "{WEB}/s/player/{version}/tv-player-ias.vflset/tv-player-ias.js"
-                )))
-                .await?;
-                (js, items, UA)
-            } else {
-                let (js, items) = tv_tracks(web, id, version, &header, &cookies).await?;
-                (js, items, MEDIA_UA)
-            };
-            ensure!(!items.is_empty(), "no direct media");
-            let mut result = base.clone();
-            result["http_headers"] = json!({"User-Agent":ua});
-            result["formats"] = Value::Array(
-                tokio::task::spawn_blocking(move || solve(js, items, web_track))
-                    .await
-                    .context("join")??,
-            );
-            let playback = crate::playback::manifest(state, &result).await?;
-            result["playback"] = playback;
-            Ok(result)
+    let web_items =
+        if page["playabilityStatus"]["status"] == "OK" && page["videoDetails"]["videoId"] == id {
+            tracks(&page)
+        } else {
+            vec![]
+        };
+    let web_available = !web_items.is_empty();
+    let tv = async {
+        if web_available
+            && state
+                .scripts
+                .tv_retry
+                .lock()
+                .await
+                .is_some_and(|t| t > Instant::now())
+        {
+            anyhow::bail!("cooldown");
         }
-        .await;
-        match candidate {
+        let wait = Duration::from_secs(if web_available { 4 } else { 30 });
+        let result = tokio::time::timeout(wait, tv_tracks(state, id, version, &header, &cookies))
+            .await
+            .context("TV deadline")
+            .and_then(|r| r);
+        if let Err(e) = &result {
+            if matches!(e.to_string().as_str(), "player HTTP 403" | "TV deadline") {
+                *state.scripts.tv_retry.lock().await =
+                    Some(Instant::now() + Duration::from_secs(120));
+            }
+        }
+        let (script, items) = result?;
+        candidate(state, &base, script, items, false).await
+    };
+    let web_page = async {
+        ensure!(web_available, "no WEB tracks");
+        let script = state
+            .scripts
+            .web
+            .get(
+                version,
+                fetch(web.get(format!(
+                    "{WEB}/s/player/{version}/tv-player-ias.vflset/tv-player-ias.js"
+                ))),
+            )
+            .await?;
+        candidate(state, &base, script, web_items, true).await
+    };
+    let (tv, web_result) = tokio::join!(tv, web_page);
+    let mut best: Option<(&str, Value)> = None;
+    for (name, result) in [("TV", tv), ("WEB", web_result)] {
+        match result {
             Ok(v) => {
-                eprintln!("selected {source} height={}", v["playback"]["height"]);
-                return Ok(v);
+                let rank = |v: &Value| {
+                    (
+                        v["playback"]["height"].as_u64().unwrap_or(0),
+                        v["playback"]["tracks"].as_array().map_or(0, Vec::len),
+                    )
+                };
+                if best.as_ref().is_none_or(|(_, b)| rank(&v) > rank(b)) {
+                    best = Some((name, v))
+                }
             }
             Err(e) => eprintln!(
-                "{source} unavailable: {:.35}",
+                "{name} unavailable: {:.35}",
                 e.to_string().split(':').next().unwrap_or_default()
             ),
         }
     }
-    anyhow::bail!("no playable source")
+    let (source, v) = best.context("no playable source")?;
+    eprintln!(
+        "selected {source} height={} watch_ms={watch_ms} total_ms={}",
+        v["playback"]["height"],
+        started.elapsed().as_millis()
+    );
+    Ok(v)
+}
+async fn candidate(
+    state: &super::State,
+    base: &Value,
+    script: Arc<Script>,
+    items: Vec<Track>,
+    is_web: bool,
+) -> Result<Value> {
+    ensure!(!items.is_empty(), "no direct media");
+    let cached = script.prepared.get().is_some();
+    let start = Instant::now();
+    let mut result = base.clone();
+    result["http_headers"] = json!({"User-Agent":if is_web{UA}else{MEDIA_UA}});
+    let solved = tokio::task::spawn_blocking(move || solve(script, items, is_web))
+        .await
+        .context("join")?;
+    if solved.is_err() {
+        let slot = if is_web {
+            &state.scripts.web
+        } else {
+            &state.scripts.tv
+        };
+        slot.clear().await;
+    }
+    result["formats"] = Value::Array(solved?);
+    if is_web {
+        eprintln!(
+            "WEB prepared_hit={cached} solve_ms={}",
+            start.elapsed().as_millis()
+        );
+    }
+    let playback = crate::playback::manifest(state, &result).await?;
+    result["playback"] = playback;
+    Ok(result)
 }
 const MEDIA_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 async fn tv_tracks(
-    web: &Client,
+    state: &super::State,
     id: &str,
     version: &str,
     header: &str,
     cookies: &[(&str, &str)],
-) -> Result<(String, Vec<Track>)> {
-    let js = fetch(web.get(format!(
-        "{WEB}/s/player/{version}/player_ias_tcl.vflset/en_US/base.js"
-    )))
-    .await?;
+) -> Result<(Arc<Script>, Vec<Track>)> {
+    let web = &state.web;
+    let js = state
+        .scripts
+        .tv
+        .get(
+            version,
+            fetch(web.get(format!(
+                "{WEB}/s/player/{version}/player_ias_tcl.vflset/en_US/base.js"
+            ))),
+        )
+        .await?;
     let sts = js
+        .text
         .split_once("signatureTimestamp:")
         .and_then(|(_, s)| {
             s.split(|c: char| !c.is_ascii_digit())

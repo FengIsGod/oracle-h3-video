@@ -1,6 +1,7 @@
 mod native;
 mod playback;
 mod player;
+mod scripts;
 mod web_player;
 use anyhow::{ensure, Result};
 use bytes::{Buf, Bytes};
@@ -19,6 +20,7 @@ struct State {
     key: Cipher,
     lock: Mutex<Option<(String, std::time::Instant, Arc<Value>)>>,
     web: reqwest::Client,
+    scripts: scripts::Scripts,
 }
 fn valid(id: &str) -> bool {
     id.len() == 11
@@ -152,6 +154,7 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
                     }
                     data.extend_from_slice(&b.copy_to_bytes(b.remaining()));
                 }
+                *a.scripts.tv_retry.lock().await = None;
                 let Ok(j) = jar(&data) else {
                     return reply(&mut s, 400, json!("invalid jar")).await;
                 };
@@ -332,6 +335,7 @@ async fn main() -> Result<()> {
         key: Cipher::new_from_slice(&hex::decode(env::var("KEY")?)?)
             .map_err(|_| anyhow::anyhow!("invalid key"))?,
         lock: Mutex::new(None),
+        scripts: scripts::Scripts::default(),
         web: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .read_timeout(Duration::from_secs(30))
