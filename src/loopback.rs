@@ -86,6 +86,10 @@ async fn dispatch(state: Arc<State>, req: Request<Body>) -> Result<Response<Body
 pub async fn serve(state: Arc<State>, addr: SocketAddr) -> Result<()> {
     ensure!(addr.ip().is_loopback(), "HTTP_BIND must use loopback");
     let app = Router::new().fallback(move |req: Request<Body>| dispatch(state.clone(), req));
-    axum::serve(tokio::net::TcpListener::bind(addr).await?, app).await?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    if addr.port() == 0 {
+        println!("{}", listener.local_addr()?.port());
+    }
+    axum::serve(listener, app).await?;
     Ok(())
 }

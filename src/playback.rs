@@ -149,7 +149,7 @@ pub async fn manifest(a: &State, v: &mut Value, linux: bool) -> Result<Value> {
             "bitrate":t["bitrate"],"source":t["source"]}),
         );
     }
-    let result = json!({"title":v["title"],"duration":v["duration"],"height":video["height"],"fps":video["fps"],
+    let result = json!({"title":v["title"],"duration":v["duration"],"width":video["width"],"height":video["height"],"fps":video["fps"],
         "tracks":tracks,"web_availability":v["web_availability"]});
     // Two clients can offer the same itag or multiple language variants.
     // Resolve the public numeric ID to the exact URL and UA that passed.

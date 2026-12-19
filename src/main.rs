@@ -16,6 +16,7 @@ use tokio::{io::AsyncWriteExt, sync::Mutex};
 mod loopback;
 use loopback::Stream;
 struct State {
+    local_jar: Option<Vec<u8>>,
     token: String,
     key: Cipher,
     lock: Mutex<Option<(String, std::time::Instant, Arc<Value>)>>,
@@ -66,6 +67,9 @@ impl State {
         request
     }
     fn read(&self) -> Result<Vec<u8>> {
+        if let Some(data) = &self.local_jar {
+            return Ok(data.clone());
+        }
         let b = fs::read("cookies.enc")?;
         ensure!(b.len() > 12);
         self.key
@@ -104,6 +108,9 @@ async fn reply(s: &mut Stream, status: u16, v: Value) -> Result<()> {
 }
 async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
     let p = r.uri().path();
+    if a.local_jar.is_some() && r.method() != "GET" {
+        return reply(&mut s, 405, json!("read only")).await;
+    }
     // Consume the request FIN before replying on bodyless streams.
     if r.method() != "PUT"
         && tokio::time::timeout(Duration::from_secs(5), s.recv_data())
@@ -343,7 +350,17 @@ async fn main() -> Result<()> {
         ensure!(res.status().is_success());
         return Ok(());
     }
+    let local_jar = if env::var("HTTP_BIND").as_deref() == Ok("127.0.0.1:0") {
+        use std::io::Read;
+        let mut data = Vec::new();
+        std::io::stdin().take(262145).read_to_end(&mut data)?;
+        ensure!(data.len() <= 262144);
+        Some(jar(&data)?)
+    } else {
+        None
+    };
     let a = Arc::new(State {
+        local_jar,
         token: format!("Bearer {token}"),
         key: Cipher::new_from_slice(&hex::decode(env::var("KEY")?)?)
             .map_err(|_| anyhow::anyhow!("invalid key"))?,
