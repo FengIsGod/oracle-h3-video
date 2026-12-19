@@ -9,6 +9,7 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/oracle-h3-video
 EnvironmentFile=/etc/oracle-h3-video.env
 Environment=HTTP_BIND=127.0.0.1:25600
+Environment=WARM_PLAYER=1
 ExecStart=/usr/local/lib/oracle-h3-video/video
 Restart=on-failure
 RestartSec=5

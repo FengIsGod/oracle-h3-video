@@ -51,11 +51,34 @@ fn evaluate(input: String) -> Result<Value> {
     })?;
     Ok(serde_json::from_str(&out)?)
 }
+// Limit peak memory even when a playback starts during background warmup.
+static ENGINE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn prepare(script: &crate::scripts::Script) -> Result<()> {
+    let _guard = ENGINE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("web runtime unavailable"))?;
+    if script.prepared.get().is_some() {
+        return Ok(());
+    }
+    let mut output = evaluate(
+        json!({"type":"player","player":script.text,"output_preprocessed":true,"requests":[]})
+            .to_string(),
+    )?;
+    let Value::String(source) = output["preprocessed_player"].take() else {
+        anyhow::bail!("missing prepared player")
+    };
+    ensure!(!source.is_empty() && source.len() <= 8 * 1024 * 1024);
+    let _ = script.prepared.set(source);
+    Ok(())
+}
 pub fn transform(
     script: &crate::scripts::Script,
     ns: Vec<String>,
     sigs: Vec<String>,
 ) -> Result<(Answers, Answers)> {
+    let _guard = ENGINE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("web runtime unavailable"))?;
     let mut input = match script.prepared.get() {
         Some(source) => json!({"type":"preprocessed","preprocessed_player":source}),
         None => json!({"type":"player","player":script.text,"output_preprocessed":true}),

@@ -104,3 +104,9 @@ preprocessed script for that revision, without account data, media URLs or
 per-video results. The existing three-minute media cache is independent.
 The journal reports WEB preprocessing hits, extraction times and selected
 height. The server does not use yt-dlp or Deno at runtime.
+
+The supplied systemd unit sets WARM_PLAYER=1. On startup with a configured
+jar, the service fetches the public test page without cookies and prepares
+its WEB script in the background. This does not load media or create a
+playback session. Playback always verifies the user's login and the current
+player revision. A request during warmup can still wait for preprocessing.

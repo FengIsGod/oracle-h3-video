@@ -183,6 +183,54 @@ fn require_explicit_login() {
     assert!(login_flag(r#"ytcfg.set({"LOGGED_IN":"true"});"#).is_err());
     assert!(session_header(b".youtube.com\tTRUE\t/\tTRUE\t1\tTEST\tvalue").is_err());
 }
+fn revision(html: &str) -> Result<&str> {
+    let version = html
+        .split_once("/s/player/")
+        .context("version")?
+        .1
+        .split('/')
+        .next()
+        .context("version")?;
+    ensure!(
+        version.len() == 8 && version.bytes().all(|b| b.is_ascii_hexdigit()),
+        "version"
+    );
+
+    Ok(version)
+}
+async fn web_script(state: &super::State, version: &str) -> Result<Arc<Script>> {
+    state
+        .scripts
+        .web
+        .get(
+            version,
+            fetch(state.web.get(format!(
+                "{WEB}/s/player/{version}/tv-player-ias.vflset/tv-player-ias.js"
+            ))),
+        )
+        .await
+}
+pub async fn warm(state: &super::State) -> Result<()> {
+    // Read only public script metadata, without sending the account session.
+    let start = Instant::now();
+    let html = fetch(
+        state
+            .web
+            .get("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+            .header("user-agent", UA),
+    )
+    .await?;
+    let script = web_script(state, revision(&html)?).await?;
+    drop(html);
+    tokio::task::spawn_blocking(move || crate::web_player::prepare(&script)).await??;
+    eprintln!("WEB warm_ms={}", start.elapsed().as_millis());
+    Ok(())
+}
+#[test]
+fn restrict_player_version() {
+    assert_eq!(revision("/s/player/1234abcd/test").unwrap(), "1234abcd");
+    assert!(revision("/s/player/../unknown").is_err());
+}
 pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<Value> {
     let web = &state.web;
     let (cookies, header) = session_header(data)?;
@@ -208,17 +256,7 @@ pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<
     ensure!(login_flag(&html)?, "login required");
     let page = embedded(&html, "ytInitialPlayerResponse = ")?;
     let watch_ms = started.elapsed().as_millis();
-    let version = html
-        .split_once("/s/player/")
-        .context("version")?
-        .1
-        .split('/')
-        .next()
-        .context("version")?;
-    ensure!(
-        version.len() == 8 && version.bytes().all(|b| b.is_ascii_hexdigit()),
-        "version"
-    );
+    let version = revision(&html)?;
     let d = &page["videoDetails"];
     let mut subtitles = json!({});
     for cap in page
@@ -268,16 +306,7 @@ pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<
     };
     let web_page = async {
         ensure!(web_available, "no WEB tracks");
-        let script = state
-            .scripts
-            .web
-            .get(
-                version,
-                fetch(web.get(format!(
-                    "{WEB}/s/player/{version}/tv-player-ias.vflset/tv-player-ias.js"
-                ))),
-            )
-            .await?;
+        let script = web_script(state, version).await?;
         candidate(state, &base, script, web_items, true).await
     };
     let (tv, web_result) = tokio::join!(tv, web_page);

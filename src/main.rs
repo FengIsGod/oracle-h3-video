@@ -341,6 +341,14 @@ async fn main() -> Result<()> {
             .read_timeout(Duration::from_secs(30))
             .build()?,
     });
+    if env::var("WARM_PLAYER").as_deref() == Ok("1") && a.read().is_ok() {
+        let state = a.clone();
+        tokio::spawn(async move {
+            if native::warm(&state).await.is_err() {
+                eprintln!("WEB warmup unavailable");
+            }
+        });
+    }
     if let Ok(addr) = env::var("HTTP_BIND") {
         return loopback::serve(a, addr.parse()?).await;
     }
