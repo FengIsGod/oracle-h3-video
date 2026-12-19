@@ -304,7 +304,12 @@ fn restrict_player_version() {
     assert_eq!(revision("/s/player/1234abcd/test").unwrap(), "1234abcd");
     assert!(revision("/s/player/../unknown").is_err());
 }
-pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<Value> {
+pub async fn resolve(
+    state: &super::State,
+    data: &[u8],
+    target: &str,
+    linux: bool,
+) -> Result<Value> {
     let web = &state.web;
     let (cookies, header) = session_header(data)?;
     let get = |u: &str| {
@@ -395,7 +400,7 @@ pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<
     }
     base["formats"] = Value::Array(formats);
     base["http_headers"] = json!({"User-Agent":UA});
-    let playback = crate::playback::manifest(state, &mut base)
+    let playback = crate::playback::manifest(state, &mut base, linux)
         .await
         .map_err(|_| NoSource(base["web_availability"].clone()))?;
     eprintln!(

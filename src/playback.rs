@@ -14,7 +14,7 @@ fn video_rank(t: &Value) -> (u64, u64, u64, u64) {
         number(t, "bitrate"),
     )
 }
-fn ranked(formats: &[Value]) -> (Vec<usize>, Vec<usize>) {
+fn ranked(formats: &[Value], linux: bool) -> (Vec<usize>, Vec<usize>) {
     let (mut videos, mut audio) = (Vec::new(), Vec::new());
     for (i, t) in formats.iter().enumerate() {
         if t["ext"] != "mp4" {
@@ -25,9 +25,18 @@ fn ranked(formats: &[Value]) -> (Vec<usize>, Vec<usize>) {
         let aac = sound.starts_with("mp4a");
         if video == "none" && aac {
             audio.push(i)
-        } else if video.starts_with("avc1")
-            && (sound == "none" || aac)
-            && (1..=1080).contains(&number(t, "height"))
+        } else if (match video
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "avc1" | "avc3" | "h264" | "hvc1" | "hev1" | "hevc" | "h265" => true,
+            "av01" | "vp09" | "vp9" => !linux,
+            _ => false,
+        }) && (sound == "none" || aac)
+            && number(t, "height") > 0
         {
             videos.push(i)
         }
@@ -77,12 +86,12 @@ type Pick = (usize, u64);
 
 // A muxed video already carries sound. A silent video is eligible only
 // alongside a verified audio-only stream from this same video ID.
-async fn select<F, Fut>(formats: &[Value], probe: F) -> Option<Vec<Pick>>
+async fn select<F, Fut>(formats: &[Value], linux: bool, probe: F) -> Option<Vec<Pick>>
 where
     F: Fn(usize) -> Fut,
     Fut: Future<Output = Option<u64>>,
 {
-    let (videos, audio) = ranked(formats);
+    let (videos, audio) = ranked(formats, linux);
     let mut audio_pick = None;
     let mut checked = audio.is_empty();
     for i in videos {
@@ -117,9 +126,9 @@ where
     None
 }
 
-pub async fn manifest(a: &State, v: &mut Value) -> Result<Value> {
+pub async fn manifest(a: &State, v: &mut Value, linux: bool) -> Result<Value> {
     let formats = v["formats"].as_array().context("formats")?;
-    let picks = select(formats, |i| {
+    let picks = select(formats, linux, |i| {
         let t = &formats[i];
         async move {
             tokio::time::timeout(Duration::from_secs(4), length(a, t))
@@ -177,38 +186,51 @@ mod tests {
     async fn highest_compatible_video_and_default_audio_across_sources() {
         let mut f = fixture();
         assert_eq!(
-            select(&f, |_| async { Some(32) }).await,
+            select(&f, true, |_| async { Some(32) }).await,
             Some(vec![(1, 32), (4, 32)])
         );
         f.push(json!({"ext":"mp4","height":1080,"fps":60,"vcodec":"avc1","acodec":"none"}));
         f.push(json!({"ext":"mp4","height":2160,"fps":60,"vcodec":"avc1","acodec":"none"}));
         f.push(json!({"ext":"mp4","acodec":"mp4a","vcodec":"none","bitrate":160000,"default_audio":true}));
         assert_eq!(
-            select(&f, |_| async { Some(32) }).await,
-            Some(vec![(6, 32), (8, 32)])
+            select(&f, true, |_| async { Some(32) }).await,
+            Some(vec![(7, 32), (8, 32)])
         );
     }
     #[tokio::test]
     async fn failure_falls_back_without_silent_or_duplicate_audio() {
         let mut f = fixture();
         assert_eq!(
-            select(&f, |i| async move { (i != 4).then_some(32) }).await,
+            select(&f, true, |i| async move { (i != 4).then_some(32) }).await,
             Some(vec![(1, 32), (5, 32)])
         );
         assert_eq!(
-            select(&f, |i| async move { (i != 1).then_some(32) }).await,
+            select(&f, true, |i| async move { (i != 1).then_some(32) }).await,
             Some(vec![(0, 32)])
         );
         assert_eq!(
-            select(&f, |i| async move { (i < 3).then_some(32) }).await,
+            select(&f, true, |i| async move { (i < 3).then_some(32) }).await,
             Some(vec![(0, 32)])
         );
-        assert_eq!(select(&f[1..3], |_| async { Some(32) }).await, None);
+        assert_eq!(select(&f[1..3], true, |_| async { Some(32) }).await, None);
         f[0]["height"] = json!(1080);
         f[0]["fps"] = json!(60);
         assert_eq!(
-            select(&f, |_| async { Some(32) }).await,
+            select(&f, true, |_| async { Some(32) }).await,
             Some(vec![(0, 32)])
+        );
+    }
+    #[tokio::test]
+    async fn codec_profiles_and_fallback() {
+        let mut f = fixture();
+        for (codec, height) in [("hev1.1", 2160), ("hvc1.2", 4320), ("av01.0", 8640)] {
+            f.push(json!({"ext":"mp4","height":height,"vcodec":codec,"acodec":"none"}));
+        }
+        assert_eq!(ranked(&f, true).0, vec![7, 6, 1, 0]);
+        assert_eq!(ranked(&f, false).0[0], 8);
+        assert_eq!(
+            select(&f, true, |i| async move { (i != 7).then_some(32) }).await,
+            Some(vec![(6, 32), (4, 32)])
         );
     }
     #[test]

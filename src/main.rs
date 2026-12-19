@@ -72,20 +72,22 @@ impl State {
             .decrypt((&b[..12]).into(), &b[12..])
             .map_err(|_| anyhow::anyhow!("cookie authentication failed"))
     }
-    async fn extract(&self, data: &[u8], target: &str) -> Result<Value> {
-        native::resolve(self, data, target).await.map_err(|e| {
-            eprintln!(
-                "native stage: {}",
-                e.to_string()
-                    .split(':')
-                    .next()
-                    .unwrap_or("unknown")
-                    .chars()
-                    .take(24)
-                    .collect::<String>()
-            );
-            e
-        })
+    async fn extract(&self, data: &[u8], target: &str, linux: bool) -> Result<Value> {
+        native::resolve(self, data, target, linux)
+            .await
+            .map_err(|e| {
+                eprintln!(
+                    "native stage: {}",
+                    e.to_string()
+                        .split(':')
+                        .next()
+                        .unwrap_or("unknown")
+                        .chars()
+                        .take(24)
+                        .collect::<String>()
+                );
+                e
+            })
     }
 }
 async fn reply(s: &mut Stream, status: u16, v: Value) -> Result<()> {
@@ -158,7 +160,7 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
                 let Ok(j) = jar(&data) else {
                     return reply(&mut s, 400, json!("invalid jar")).await;
                 };
-                if a.extract(&j, "https://www.youtube.com/watch?v=jNQXAC9IVRw")
+                if a.extract(&j, "https://www.youtube.com/watch?v=jNQXAC9IVRw", false)
                     .await
                     .is_err()
                 {
@@ -206,7 +208,10 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
     let v = match guard.as_ref() {
         Some((k, t, v)) if k == &target && t.elapsed() < Duration::from_secs(180) => v.clone(),
         _ => {
-            let v = match a.extract(&data, &target).await {
+            let v = match a
+                .extract(&data, &target, r.uri().query() == Some("profile=linux"))
+                .await
+            {
                 Ok(v) => v,
                 Err(e)
                     if matches!(e.to_string().as_str(), "cookies expired" | "login required") =>

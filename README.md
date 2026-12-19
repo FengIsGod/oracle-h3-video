@@ -49,7 +49,7 @@ The smoke test checks HTTP/3 error responses, uploads a Cookie jar, searches, an
 
 ## River for iOS
 
-The [iOS client](https://github.com/FengIsGod/river-ios) uses this branch's authenticated `GET /v1/videos/{id}/playback` endpoint. The response includes title, duration, height and tracks. Each track has a decimal string id, a positive length in bytes and a Boolean audio flag. One track represents a combined MP4. Two tracks represent H.264 video and AAC audio. The default selects the highest AVC resolution up to 1080p. An incompatible format set gives HTTP 422.
+The [iOS client](https://github.com/FengIsGod/river-ios) uses this branch's authenticated `GET /v1/videos/{id}/playback` endpoint. The response includes title, duration, height and tracks. Each track has a decimal string id, a positive length in bytes and a Boolean audio flag. One track represents a combined MP4. Two tracks represent MP4 video and AAC audio. The default allows AVC, HEVC, AV1 and VP9 in MP4. Linux requests `?profile=linux` for AVC and HEVC. An incompatible format set gives HTTP 422.
 
 The client uses `GET /v1/videos/{id}/streams/{format}` with bounded Range requests and checks HTTP/3, status 206, Content-Range and byte count. Media URLs and YouTube credentials stay on the server after import.
 
@@ -91,7 +91,7 @@ The systemd service imposes a 352 MiB ceiling for the whole process.
 ## Startup and track selection
 
 After a fresh login check, the server runs TV and WEB concurrently and
-ranks verified tracks by height (up to 1080p AVC). Split MP4 and AAC are
+ranks verified tracks by height. Split MP4 and AAC are
 probed concurrently. Prefer default audio and higher bitrates, then try
 lower renditions if a probe fails. With direct WEB media available the TV
 request has four seconds. A TV timeout or 403 starts a two-minute cooldown.
@@ -116,7 +116,7 @@ player revision. A request during warmup can still wait for preprocessing.
 River follows the intent of [yt-dlp's default format selection](https://github.com/yt-dlp/yt-dlp#format-selection)
 within the Linux H.264/AAC MP4 profile. The server pools direct candidates
 from eligible TV and WEB responses for the same video ID. It ranks video by
-height up to 1080p, frame rate, width and bitrate. A verified combined file
+height, frame rate, width and bitrate. A verified combined file
 already supplies audio. For video-only files, the server ranks AAC by default
 language, bitrate, channels and sample rate, and checks both ranges in parallel.
 Failed probes advance to the next eligible track. A silent track by itself
