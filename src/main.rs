@@ -208,16 +208,23 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
         _ => {
             let v = match a.extract(&data, &target).await {
                 Ok(v) => v,
-                Err(e) if e.to_string() == "no playable source" => {
-                    return reply(&mut s, 422, json!("no playable source")).await
-                }
                 Err(e)
                     if matches!(e.to_string().as_str(), "cookies expired" | "login required") =>
                 {
                     *guard = None;
                     return reply(&mut s, 428, json!("login required")).await;
                 }
-                Err(_) => return reply(&mut s, 502, json!("extraction failed")).await,
+                Err(e) => {
+                    if let Some(native::NoSource(info)) = e.downcast_ref::<native::NoSource>() {
+                        return reply(
+                            &mut s,
+                            422,
+                            json!({"error":"no playable source","web_availability":info}),
+                        )
+                        .await;
+                    }
+                    return reply(&mut s, 502, json!("extraction failed")).await;
+                }
             };
             let v = Arc::new(v);
             if !target.starts_with("ytsearch") {
@@ -245,16 +252,17 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
         return reply(&mut s, 200, v["playback"].clone()).await;
     }
     let formats = list("formats");
+    let mut request_meta = v.as_ref();
     let link=match parts.as_slice(){
-[_,_,_,_]=>return reply(&mut s,200,json!({"title":v["title"],"duration":v["duration"],"formats":formats.iter().filter(|x|x["protocol"]=="https").map(|x|json!({"id":x["format_id"],"video":x["vcodec"],"audio":x["acodec"],"height":x["height"],"ext":x["ext"]})).collect::<Vec<_>>()})).await,
-[_,_,_,_,"streams",id]=>formats.iter().find(|x|x["format_id"].as_str()==Some(*id)).and_then(|x|x["url"].as_str()),
-[_,_,_,_,"thumbnail"]=>v["thumbnail"].as_str(),
-[_,_,_,_,"captions",lang]=>v["subtitles"][*lang].as_array().and_then(|xs|xs.iter().find(|x|x["ext"]=="vtt")).and_then(|x|x["url"].as_str()),
-_=>None};
+        [_,_,_,_]=>return reply(&mut s,200,json!({"title":v["title"],"duration":v["duration"],"web_availability":v["web_availability"],"formats":formats.iter().map(|x|json!({"id":x["format_id"],"video":x["vcodec"],"audio":x["acodec"],"height":x["height"],"ext":x["ext"],"fps":x["fps"],"bitrate":x["bitrate"],"source":x["source"]})).collect::<Vec<_>>()})).await,
+        [_,_,_,_,"streams",id]=>formats.iter().find(|t|t["format_id"].as_str()==Some(*id)).and_then(|t|{request_meta=t;t["url"].as_str()}),
+        [_,_,_,_,"thumbnail"]=>v["thumbnail"].as_str(),
+        [_,_,_,_,"captions",lang]=>v["subtitles"][*lang].as_array().and_then(|xs|xs.iter().find(|x|x["ext"]=="vtt")).and_then(|x|x["url"].as_str()),
+        _=>None};
     let Some(link) = link.filter(|l| allowed(l)) else {
         return reply(&mut s, 404, json!("not found")).await;
     };
-    let mut req = a.media_request(link, &v);
+    let mut req = a.media_request(link, request_meta);
     if let Some(range) = r.headers().get("range") {
         req = req.header("range", range)
     }

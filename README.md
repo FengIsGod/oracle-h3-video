@@ -110,3 +110,41 @@ jar, the service fetches the public test page without cookies and prepares
 its WEB script in the background. This does not load media or create a
 playback session. Playback always verifies the user's login and the current
 player revision. A request during warmup can still wait for preprocessing.
+
+## Linux format selection and SABR compatibility
+
+River follows the intent of [yt-dlp's default format selection](https://github.com/yt-dlp/yt-dlp#format-selection)
+within the Linux H.264/AAC MP4 profile. The server pools direct candidates
+from eligible TV and WEB responses for the same video ID. It ranks video by
+height up to 1080p, frame rate, width and bitrate. A verified combined file
+already supplies audio. For video-only files, the server ranks AAC by default
+language, bitrate, channels and sample rate, and checks both ranges in parallel.
+Failed probes advance to the next eligible track. A silent track by itself
+is never a successful result. For duplicate format IDs, retain the verified
+URL and request headers together. This does not implement the yt-dlp expression
+language or reproduce every upstream tie-breaker.
+
+Run `river-linux inspect aqz-KE-bpKQ`. The returned tracks represent actual
+verified choices. The web_availability object describes the watch page alone.
+It reports SABR presence, number of listed adaptive entries, direct candidates
+before probing, and highest listed height. These numbers exclude the combined
+formats list. An empty adaptive candidate list can coexist with working format
+18. HTTP 422 also includes this report if no source passes. No media URLs or
+cookies are returned by this report.
+
+### Protocol assessment
+
+[YouTube WEB responses](https://github.com/yt-dlp/yt-dlp/issues/12482) can
+list resolutions without a separate URL per track. SABR is detected only.
+The existing origin uses fixed lengths and random byte ranges. A SABR session
+returns [UMP media headers, payloads and end markers](https://github.com/LuanRT/googlevideo)
+and cannot be substituted for a file URL. HTTP/3 between River and Oracle
+can remain unchanged if a future server adapter can reconstruct stable ranges.
+
+A future adapter would have to maintain per-playback state, separate audio
+and video by media headers, retain initialization data and a bounded segment
+index, and map forward and backward seeks to time and byte positions. A change
+of representation must not change bytes under an already issued track ID.
+If stable offsets and lengths are unavailable, the API will need a segmented
+playback mode. Validate random seeks, cancellation, expiry, bounded memory and
+audio sync before advertising support. No DRM-protected tracks are selected.

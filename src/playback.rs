@@ -1,39 +1,57 @@
 use crate::{allowed, State};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::{cmp::Reverse, future::Future, time::Duration};
 
-fn ranked(v: &Value) -> (Vec<&Value>, Vec<&Value>) {
-    let mut videos = Vec::new();
-    let mut audio = Vec::new();
-    for t in v["formats"].as_array().into_iter().flatten() {
+fn number(t: &Value, key: &str) -> u64 {
+    t[key].as_u64().unwrap_or(0)
+}
+fn video_rank(t: &Value) -> (u64, u64, u64, u64) {
+    (
+        number(t, "height"),
+        number(t, "fps"),
+        number(t, "width"),
+        number(t, "bitrate"),
+    )
+}
+fn ranked(formats: &[Value]) -> (Vec<usize>, Vec<usize>) {
+    let (mut videos, mut audio) = (Vec::new(), Vec::new());
+    for (i, t) in formats.iter().enumerate() {
         if t["ext"] != "mp4" {
             continue;
         }
-        if t["vcodec"] == "none" && t["acodec"].as_str().is_some_and(|s| s.starts_with("mp4a")) {
-            audio.push(t);
-        } else if t["vcodec"].as_str().is_some_and(|s| s.starts_with("avc1"))
-            && t["height"]
-                .as_u64()
-                .is_some_and(|n| (1..=1080).contains(&n))
+        let video = t["vcodec"].as_str().unwrap_or_default();
+        let sound = t["acodec"].as_str().unwrap_or_default();
+        let aac = sound.starts_with("mp4a");
+        if video == "none" && aac {
+            audio.push(i)
+        } else if video.starts_with("avc1")
+            && (sound == "none" || aac)
+            && (1..=1080).contains(&number(t, "height"))
         {
-            videos.push(t);
+            videos.push(i)
         }
     }
-    let number = |t: &Value, key: &str| t[key].as_u64().unwrap_or(0);
-    videos.sort_by_key(|t| {
-        std::cmp::Reverse((number(t, "height"), number(t, "fps"), number(t, "bitrate")))
+    videos.sort_by_key(|&i| Reverse(video_rank(&formats[i])));
+    audio.sort_by_key(|&i| {
+        let t = &formats[i];
+        Reverse((
+            t["default_audio"] == true,
+            number(t, "bitrate"),
+            number(t, "channels"),
+            number(t, "sample_rate"),
+        ))
     });
-    audio.sort_by_key(|t| std::cmp::Reverse((t["default_audio"] == true, number(t, "bitrate"))));
-    if audio.is_empty() {
-        videos.retain(|t| t["acodec"] != "none");
-    }
     (videos, audio)
 }
-async fn length(a: &State, v: &Value, t: &Value) -> Result<u64> {
+fn valid_sample(total: u64, sample: &[u8]) -> bool {
+    total >= 32 && sample.len() == 32 && &sample[4..8] == b"ftyp"
+}
+async fn length(a: &State, t: &Value) -> Result<u64> {
     let url = t["url"].as_str().context("url")?;
     ensure!(allowed(url));
     let mut res = a
-        .media_request(url, v)
+        .media_request(url, t)
         .header("range", "bytes=0-31")
         .send()
         .await
@@ -52,86 +70,154 @@ async fn length(a: &State, v: &Value, t: &Value) -> Result<u64> {
         ensure!(sample.len() + chunk.len() <= 32, "oversized range");
         sample.extend_from_slice(&chunk);
     }
-    ensure!(valid_sample(total, &sample), "invalid MP4 sample");
+    ensure!(valid_sample(total, &sample), "invalid media sample");
     Ok(total)
 }
-fn valid_sample(total: u64, sample: &[u8]) -> bool {
-    total >= 32 && sample.len() == 32 && &sample[4..8] == b"ftyp"
-}
-#[test]
-fn reject_unplayable_media() {
-    let mut b = [0; 32];
-    assert!(!valid_sample(100, &b));
-    b[4..8].copy_from_slice(b"ftyp");
-    assert!(valid_sample(100, &b));
-    assert!(!valid_sample(100, &b[..12]));
-    assert!(!valid_sample(10, &b));
-}
-async fn probe(a: &State, v: &Value, t: &Value, audio: bool) -> Option<Value> {
-    let n = tokio::time::timeout(std::time::Duration::from_secs(4), length(a, v, t))
-        .await
-        .ok()?
-        .ok()?;
-    Some(json!({"id":t["format_id"],"length":n,"audio":audio}))
-}
-async fn first_audio(a: &State, v: &Value, tracks: &[&Value]) -> Option<Value> {
-    for t in tracks.iter().take(3) {
-        if let Some(verified) = probe(a, v, t, true).await {
-            return Some(verified);
+type Pick = (usize, u64);
+
+// A muxed video already carries sound. A silent video is eligible only
+// alongside a verified audio-only stream from this same video ID.
+async fn select<F, Fut>(formats: &[Value], probe: F) -> Option<Vec<Pick>>
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = Option<u64>>,
+{
+    let (videos, audio) = ranked(formats);
+    let mut audio_pick = None;
+    let mut checked = audio.is_empty();
+    for i in videos {
+        let split = formats[i]["acodec"] == "none";
+        if split && checked && audio_pick.is_none() {
+            continue;
+        }
+        let size = if split && !checked {
+            let first_audio = async {
+                for &j in &audio {
+                    if let Some(n) = probe(j).await {
+                        return Some((j, n));
+                    }
+                }
+                None
+            };
+            let (v, sound) = tokio::join!(probe(i), first_audio);
+            audio_pick = sound;
+            checked = true;
+            v
+        } else {
+            probe(i).await
+        };
+        let Some(n) = size else { continue };
+        if !split {
+            return Some(vec![(i, n)]);
+        }
+        if let Some(sound) = audio_pick {
+            return Some(vec![(i, n), sound]);
         }
     }
     None
 }
-pub async fn manifest(a: &State, v: &Value) -> Result<Value> {
-    let (videos, audio) = ranked(v);
-    let mut verified_audio = None;
-    let mut tried_audio = false;
-    for t in videos {
-        let split = t["acodec"] == "none";
-        if split && tried_audio && verified_audio.is_none() {
-            continue;
+
+pub async fn manifest(a: &State, v: &mut Value) -> Result<Value> {
+    let formats = v["formats"].as_array().context("formats")?;
+    let picks = select(formats, |i| {
+        let t = &formats[i];
+        async move {
+            tokio::time::timeout(Duration::from_secs(4), length(a, t))
+                .await
+                .ok()?
+                .ok()
         }
-        let video = if split && !tried_audio {
-            let (video, sound) = tokio::join!(probe(a, v, t, false), first_audio(a, v, &audio));
-            verified_audio = sound;
-            tried_audio = true;
-            video
-        } else {
-            probe(a, v, t, false).await
-        };
-        let Some(video) = video else { continue };
-        let mut tracks = vec![video];
-        if split {
-            let Some(sound) = verified_audio.as_ref() else {
-                continue;
-            };
-            tracks.push(sound.clone());
-        }
-        return Ok(
-            json!({"title":v["title"],"height":t["height"],"duration":v["duration"],"tracks":tracks}),
+    })
+    .await
+    .context("no playable source")?;
+    let video = &formats[picks[0].0];
+    let mut tracks = vec![];
+    for &(i, n) in &picks {
+        let t = &formats[i];
+        tracks.push(
+            json!({"id":t["format_id"],"length":n,"audio":t["vcodec"]=="none",
+            "ext":t["ext"],"video_codec":t["vcodec"],"audio_codec":t["acodec"],
+            "bitrate":t["bitrate"],"source":t["source"]}),
         );
     }
-    anyhow::bail!("no verified AVC/AAC tracks")
-}
-#[test]
-fn rank_split_and_fallback() {
-    let mut v = json!({"formats":[
-        {"ext":"mp4","vcodec":"avc1","height":360,"acodec":"mp4a"},
-        {"ext":"mp4","vcodec":"avc1","height":720,"acodec":"none"},
-        {"ext":"mp4","vcodec":"avc1","height":1080,"acodec":"none"},
-        {"ext":"mp4","vcodec":"avc1","height":2160,"acodec":"none"}
-    ]});
-    assert_eq!(ranked(&v).0.len(), 1);
-    for (rate, default) in [(192000, false), (64000, true), (128000, true)] {
-        v["formats"].as_array_mut().unwrap().push(json!({"ext":"mp4","vcodec":"none","acodec":"mp4a.40.2","bitrate":rate,"default_audio":default}));
-    }
-    let (video, audio) = ranked(&v);
-    assert_eq!(
-        video
-            .iter()
-            .map(|t| t["height"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
-        [1080, 720, 360]
+    let result = json!({"title":v["title"],"duration":v["duration"],"height":video["height"],"fps":video["fps"],
+        "tracks":tracks,"web_availability":v["web_availability"]});
+    // Two clients can offer the same itag or multiple language variants.
+    // Resolve the public numeric ID to the exact URL and UA that passed.
+    let chosen = picks
+        .iter()
+        .map(|&(i, _)| formats[i].clone())
+        .collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    let all = std::mem::take(v["formats"].as_array_mut().unwrap());
+    v["formats"] = Value::Array(
+        chosen
+            .into_iter()
+            .chain(all)
+            .filter(|t| seen.insert(t["format_id"].as_str().unwrap_or_default().to_owned()))
+            .collect(),
     );
-    assert_eq!(audio[0]["bitrate"], 128000);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Vec<Value> {
+        vec![
+            json!({"source":"WEB","ext":"mp4","height":360,"vcodec":"avc1","acodec":"mp4a"}),
+            json!({"source":"TV","ext":"mp4","height":1080,"vcodec":"avc1","acodec":"none"}),
+            json!({"source":"WEB","ext":"webm","height":2160,"vcodec":"vp09","acodec":"none"}),
+            json!({"source":"TV","ext":"webm","acodec":"opus","vcodec":"none","bitrate":160000,"default_audio":true}),
+            json!({"source":"WEB","ext":"mp4","acodec":"mp4a","vcodec":"none","bitrate":128000,"default_audio":true}),
+            json!({"source":"TV","ext":"mp4","acodec":"mp4a","vcodec":"none","bitrate":192000,"default_audio":false}),
+        ]
+    }
+    #[tokio::test]
+    async fn highest_compatible_video_and_default_audio_across_sources() {
+        let mut f = fixture();
+        assert_eq!(
+            select(&f, |_| async { Some(32) }).await,
+            Some(vec![(1, 32), (4, 32)])
+        );
+        f.push(json!({"ext":"mp4","height":1080,"fps":60,"vcodec":"avc1","acodec":"none"}));
+        f.push(json!({"ext":"mp4","height":2160,"fps":60,"vcodec":"avc1","acodec":"none"}));
+        f.push(json!({"ext":"mp4","acodec":"mp4a","vcodec":"none","bitrate":160000,"default_audio":true}));
+        assert_eq!(
+            select(&f, |_| async { Some(32) }).await,
+            Some(vec![(6, 32), (8, 32)])
+        );
+    }
+    #[tokio::test]
+    async fn failure_falls_back_without_silent_or_duplicate_audio() {
+        let mut f = fixture();
+        assert_eq!(
+            select(&f, |i| async move { (i != 4).then_some(32) }).await,
+            Some(vec![(1, 32), (5, 32)])
+        );
+        assert_eq!(
+            select(&f, |i| async move { (i != 1).then_some(32) }).await,
+            Some(vec![(0, 32)])
+        );
+        assert_eq!(
+            select(&f, |i| async move { (i < 3).then_some(32) }).await,
+            Some(vec![(0, 32)])
+        );
+        assert_eq!(select(&f[1..3], |_| async { Some(32) }).await, None);
+        f[0]["height"] = json!(1080);
+        f[0]["fps"] = json!(60);
+        assert_eq!(
+            select(&f, |_| async { Some(32) }).await,
+            Some(vec![(0, 32)])
+        );
+    }
+    #[test]
+    fn validate_container() {
+        let mut buf = [0; 32];
+        assert!(!valid_sample(100, &buf));
+        buf[4..8].copy_from_slice(b"ftyp");
+        assert!(valid_sample(100, &buf));
+        assert!(!valid_sample(100, &buf[..8]));
+        assert!(!valid_sample(10, &buf));
+    }
 }

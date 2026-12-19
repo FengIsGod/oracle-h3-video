@@ -70,16 +70,89 @@ struct Track {
 
     meta: Value,
 }
+fn track(x: &Value) -> Option<Track> {
+    if x["drmFamilies"].as_array().is_some_and(|f| !f.is_empty()) || !x["drmTrackType"].is_null() {
+        return None;
+    }
+    let c = x["signatureCipher"].as_str().unwrap_or_default();
+    let raw = x["url"]
+        .as_str()
+        .map(String::from)
+        .or_else(|| field(c, "url"))?;
+    if !super::allowed(&raw) {
+        return None;
+    }
+    let mime = x["mimeType"].as_str()?;
+    let (kind, ext) = mime.split(';').next()?.split_once('/')?;
+    if !matches!(kind, "video" | "audio") || !matches!(ext, "mp4" | "webm") {
+        return None;
+    }
+    let mut codecs = mime
+        .split("codecs=\"")
+        .nth(1)?
+        .split('"')
+        .next()?
+        .split(',')
+        .map(str::trim);
+    let first = codecs.next()?;
+    let (video, audio) = if kind == "audio" {
+        ("none", first)
+    } else {
+        (first, codecs.next().unwrap_or("none"))
+    };
+    let id = x["itag"].as_u64()?.to_string();
+    Some(Track {
+        url: Url::parse(&raw).ok()?,
+        sig: field(c, "s"),
+        sp: field(c, "sp").unwrap_or_else(|| "signature".into()),
+        meta: json!({
+            "bitrate":x["bitrate"],"fps":x["fps"],"width":x["width"],"height":x["height"],
+            "default_audio":x.pointer("/audioTrack/audioIsDefault"),"channels":x["audioChannels"],
+            "sample_rate":x["audioSampleRate"].as_str().and_then(|s|s.parse::<u64>().ok()),
+            "length":x["contentLength"].as_str().and_then(|s|s.parse::<u64>().ok()),
+            "format_id":id,"protocol":"https","ext":ext,"vcodec":video,"acodec":audio
+        }),
+    })
+}
 fn tracks(v: &Value) -> Vec<Track> {
-    ["adaptiveFormats","formats"].into_iter().flat_map(|k|v["streamingData"][k].as_array().into_iter().flatten()).filter_map(|x|{
-let c=x["signatureCipher"].as_str().unwrap_or_default();
-let raw=x["url"].as_str().map(String::from).or_else(||field(c,"url"))?;
-if !super::allowed(&raw){return None}
-let mime=x["mimeType"].as_str()?;
-let codec=mime.split('"').nth(1).unwrap_or("unknown");
-let audio=mime.starts_with("audio/");
-Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),sp:field(c,"sp").unwrap_or_else(||"signature".into()),meta:json!({"bitrate":x["bitrate"],"fps":x["fps"],"default_audio":x.pointer("/audioTrack/audioIsDefault"),"length":x["contentLength"].as_str().and_then(|s|s.parse::<u64>().ok()),"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
-}).collect()
+    ["adaptiveFormats", "formats"]
+        .into_iter()
+        .flat_map(|k| v["streamingData"][k].as_array().into_iter().flatten())
+        .filter_map(track)
+        .collect()
+}
+fn availability(page: &Value) -> Value {
+    let d = &page["streamingData"];
+    let formats = d["adaptiveFormats"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    json!({
+        "sabr_advertised":d["serverAbrStreamingUrl"].as_str().is_some_and(|s|!s.is_empty()),
+        "sabr_supported":false,
+        "adaptive_listed":formats.len(),
+        "adaptive_direct_candidates":formats.iter().filter_map(track).count(),
+        "max_advertised_height":formats.iter().filter_map(|t|t["height"].as_u64()).max()
+    })
+}
+#[derive(Debug)]
+pub struct NoSource(pub Value);
+impl std::fmt::Display for NoSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no playable source")
+    }
+}
+impl std::error::Error for NoSource {}
+#[test]
+fn sabr_is_metadata_not_a_direct_candidate() {
+    let page = json!({"streamingData":{"serverAbrStreamingUrl":"private","adaptiveFormats":[{"itag":137,"height":1080}],"formats":[{"url":"https://abc.googlevideo.com/media","itag":18,"mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""}]}});
+    let info = availability(&page);
+    assert_eq!(info["sabr_advertised"], true);
+    assert_eq!(info["adaptive_direct_candidates"], 0);
+    assert!(!info.to_string().contains("private"));
+    let t = tracks(&page);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].meta["acodec"], "mp4a.40.2");
 }
 fn solve(js: Arc<Script>, items: Vec<Track>, web_track: bool) -> Result<Vec<Value>> {
     let mut ns: Vec<_> = items
@@ -271,7 +344,7 @@ pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<
             }
         }
     }
-    let base = json!({"title":d["title"],"duration":d["lengthSeconds"].as_str().and_then(|s|s.parse::<u64>().ok()),"thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),"subtitles":subtitles});
+    let mut base = json!({"web_availability":availability(&page),"title":d["title"],"duration":d["lengthSeconds"].as_str().and_then(|s|s.parse::<u64>().ok()),"thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),"subtitles":subtitles});
     let web_items =
         if page["playabilityStatus"]["status"] == "OK" && page["videoDetails"]["videoId"] == id {
             tracks(&page)
@@ -302,54 +375,48 @@ pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<
             }
         }
         let (script, items) = result?;
-        candidate(state, &base, script, items, false).await
+        candidate(state, script, items, false).await
     };
     let web_page = async {
         ensure!(web_available, "no WEB tracks");
         let script = web_script(state, version).await?;
-        candidate(state, &base, script, web_items, true).await
+        candidate(state, script, web_items, true).await
     };
     let (tv, web_result) = tokio::join!(tv, web_page);
-    let mut best: Option<(&str, Value)> = None;
+    let mut formats = Vec::new();
     for (name, result) in [("TV", tv), ("WEB", web_result)] {
         match result {
-            Ok(v) => {
-                let rank = |v: &Value| {
-                    (
-                        v["playback"]["height"].as_u64().unwrap_or(0),
-                        v["playback"]["tracks"].as_array().map_or(0, Vec::len),
-                    )
-                };
-                if best.as_ref().is_none_or(|(_, b)| rank(&v) > rank(b)) {
-                    best = Some((name, v))
-                }
-            }
+            Ok(rows) => formats.extend(rows),
             Err(e) => eprintln!(
                 "{name} unavailable: {:.35}",
                 e.to_string().split(':').next().unwrap_or_default()
             ),
         }
     }
-    let (source, v) = best.context("no playable source")?;
+    base["formats"] = Value::Array(formats);
+    base["http_headers"] = json!({"User-Agent":UA});
+    let playback = crate::playback::manifest(state, &mut base)
+        .await
+        .map_err(|_| NoSource(base["web_availability"].clone()))?;
     eprintln!(
-        "selected {source} height={} watch_ms={watch_ms} total_ms={}",
-        v["playback"]["height"],
+        "selected {} height={} tracks={} watch_ms={watch_ms} total_ms={}",
+        playback["tracks"][0]["source"],
+        playback["height"],
+        playback["tracks"].as_array().map_or(0, Vec::len),
         started.elapsed().as_millis()
     );
-    Ok(v)
+    base["playback"] = playback;
+    Ok(base)
 }
 async fn candidate(
     state: &super::State,
-    base: &Value,
     script: Arc<Script>,
     items: Vec<Track>,
     is_web: bool,
-) -> Result<Value> {
+) -> Result<Vec<Value>> {
     ensure!(!items.is_empty(), "no direct media");
     let cached = script.prepared.get().is_some();
     let start = Instant::now();
-    let mut result = base.clone();
-    result["http_headers"] = json!({"User-Agent":if is_web{UA}else{MEDIA_UA}});
     let solved = tokio::task::spawn_blocking(move || solve(script, items, is_web))
         .await
         .context("join")?;
@@ -361,15 +428,17 @@ async fn candidate(
         };
         slot.clear().await;
     }
-    result["formats"] = Value::Array(solved?);
+    let mut result = solved?;
+    for t in &mut result {
+        t["source"] = json!(if is_web { "WEB" } else { "TV" });
+        t["http_headers"] = json!({"User-Agent":if is_web{UA}else{MEDIA_UA}});
+    }
     if is_web {
         eprintln!(
             "WEB prepared_hit={cached} solve_ms={}",
             start.elapsed().as_millis()
         );
     }
-    let playback = crate::playback::manifest(state, &result).await?;
-    result["playback"] = playback;
     Ok(result)
 }
 const MEDIA_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
