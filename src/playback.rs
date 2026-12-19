@@ -40,7 +40,10 @@ async fn length(a: &State, v: &Value, t: &Value) -> Result<u64> {
         )
         .send()
         .await?;
-    ensure!(res.status() == 206);
+    if res.status() != 206 {
+        eprintln!("media length HTTP {}", res.status().as_u16());
+        anyhow::bail!("length unavailable");
+    }
     Ok(res
         .headers()
         .get("content-range")

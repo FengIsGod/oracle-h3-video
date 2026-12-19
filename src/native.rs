@@ -242,8 +242,17 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
             .header("x-origin", WEB);
     }
     let body = json!({"videoId":id,"context":{"client":{"clientName":"TVHTML5","clientVersion":"5.20260707","userAgent":MEDIA_UA}},"playbackContext":{"contentPlaybackContext":{"signatureTimestamp":sts}}});
-    let player: Value =
-        serde_json::from_str(&fetch(req.body(body.to_string())).await?).context("player json")?;
+    let player: Value = match fetch(req.body(body.to_string())).await {
+        Ok(body) => serde_json::from_str(&body).context("player json")?,
+        Err(err)
+            if page["playabilityStatus"]["status"] == "OK"
+                && page["videoDetails"]["videoId"] == id =>
+        {
+            eprintln!("TV request failed ({err}), checking signed-in watch page");
+            Value::Null
+        }
+        Err(err) => return Err(err),
+    };
     let mut items = tracks(&player);
     eprintln!(
         "native tracks={} status={}",
@@ -251,7 +260,12 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         player["playabilityStatus"]["status"]
     );
     let ua = if items.is_empty() {
+        ensure!(
+            page["playabilityStatus"]["status"] == "OK" && page["videoDetails"]["videoId"] == id,
+            "page not playable"
+        );
         items = tracks(&page);
+        eprintln!("watch tracks={}", items.len());
         UA
     } else {
         MEDIA_UA
