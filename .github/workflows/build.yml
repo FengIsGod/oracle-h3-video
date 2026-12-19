@@ -9,6 +9,7 @@ jobs:
       RUSTFLAGS: --cfg reqwest_unstable -C debuginfo=0
     steps:
       - uses: actions/checkout@v4
+      - run: bash scripts/prepare-ejs.sh --github
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
