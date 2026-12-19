@@ -1,3 +1,4 @@
+mod availability;
 mod native;
 mod playback;
 mod player;
@@ -15,25 +16,11 @@ use std::{env, fs, sync::Arc, time::Duration};
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 mod loopback;
 use loopback::Stream;
-// Keep range requests on the pool used to verify this playback, without
-// reusing CDN connections across independently resolved manifests.
-#[derive(Clone)]
-struct Media(reqwest::Client);
-impl Media {
-    fn new() -> Result<Self> {
-        Ok(Self(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .read_timeout(Duration::from_secs(30))
-                .build()?,
-        ))
-    }
-}
 struct State {
     local_jar: Option<Vec<u8>>,
     token: String,
     key: Cipher,
-    lock: Mutex<Option<(String, std::time::Instant, Arc<Value>, Media)>>,
+    lock: Mutex<Option<(String, std::time::Instant, Arc<Value>)>>,
     web: reqwest::Client,
     scripts: scripts::Scripts,
 }
@@ -72,16 +59,14 @@ fn jar(data: &[u8]) -> Result<Vec<u8>> {
     ensure!(out.lines().count() > 1);
     Ok(out.into_bytes())
 }
-impl Media {
+impl State {
     fn media_request(&self, link: &str, v: &Value) -> reqwest::RequestBuilder {
-        let mut request = self.0.get(link).header("accept-encoding", "identity");
+        let mut request = self.web.get(link).header("accept-encoding", "identity");
         if let Some(ua) = v["http_headers"]["User-Agent"].as_str() {
             request = request.header("user-agent", ua);
         }
         request
     }
-}
-impl State {
     fn read(&self) -> Result<Vec<u8>> {
         if let Some(data) = &self.local_jar {
             return Ok(data.clone());
@@ -92,14 +77,8 @@ impl State {
             .decrypt((&b[..12]).into(), &b[12..])
             .map_err(|_| anyhow::anyhow!("cookie authentication failed"))
     }
-    async fn extract(
-        &self,
-        media: &Media,
-        data: &[u8],
-        target: &str,
-        linux: bool,
-    ) -> Result<Value> {
-        native::resolve(self, media, data, target, linux)
+    async fn extract(&self, data: &[u8], target: &str, linux: bool) -> Result<Value> {
+        native::resolve(self, data, target, linux)
             .await
             .map_err(|e| {
                 eprintln!(
@@ -189,14 +168,9 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
                 let Ok(j) = jar(&data) else {
                     return reply(&mut s, 400, json!("invalid jar")).await;
                 };
-                if a.extract(
-                    &Media::new()?,
-                    &j,
-                    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
-                    false,
-                )
-                .await
-                .is_err()
+                if a.extract(&j, "https://www.youtube.com/watch?v=jNQXAC9IVRw", false)
+                    .await
+                    .is_err()
                 {
                     return reply(&mut s, 422, json!("probe failed")).await;
                 }
@@ -239,19 +213,11 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
     if matches!(parts.as_slice(), ["", "v1", "videos", _, "playback"]) {
         *guard = None;
     }
-    let (v, media) = match guard.as_ref() {
-        Some((k, t, v, media)) if k == &target && t.elapsed() < Duration::from_secs(180) => {
-            (v.clone(), media.clone())
-        }
+    let v = match guard.as_ref() {
+        Some((k, t, v)) if k == &target && t.elapsed() < Duration::from_secs(180) => v.clone(),
         _ => {
-            let media = Media::new()?;
             let v = match a
-                .extract(
-                    &media,
-                    &data,
-                    &target,
-                    r.uri().query() == Some("profile=linux"),
-                )
+                .extract(&data, &target, r.uri().query() == Some("profile=linux"))
                 .await
             {
                 Ok(v) => v,
@@ -275,9 +241,9 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
             };
             let v = Arc::new(v);
             if !target.starts_with("ytsearch") {
-                *guard = Some((target, std::time::Instant::now(), v.clone(), media.clone()));
+                *guard = Some((target, std::time::Instant::now(), v.clone()));
             }
-            (v, media)
+            v
         }
     };
     drop(guard);
@@ -309,7 +275,7 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
     let Some(link) = link.filter(|l| allowed(l)) else {
         return reply(&mut s, 404, json!("not found")).await;
     };
-    let mut req = media.media_request(link, request_meta);
+    let mut req = a.media_request(link, request_meta);
     if let Some(range) = r.headers().get("range") {
         req = req.header("range", range)
     }

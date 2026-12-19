@@ -1,4 +1,4 @@
-use crate::{allowed, Media};
+use crate::{allowed, State};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{cmp::Reverse, future::Future, time::Duration};
@@ -56,7 +56,7 @@ fn ranked(formats: &[Value], linux: bool) -> (Vec<usize>, Vec<usize>) {
 fn valid_sample(total: u64, sample: &[u8]) -> bool {
     total >= 32 && sample.len() == 32 && &sample[4..8] == b"ftyp"
 }
-async fn length(a: &Media, t: &Value) -> Result<u64> {
+async fn length(a: &State, t: &Value) -> Result<u64> {
     let url = t["url"].as_str().context("url")?;
     ensure!(allowed(url));
     let mut res = a
@@ -127,7 +127,7 @@ where
     None
 }
 
-pub async fn manifest(a: &Media, v: &mut Value, linux: bool) -> Result<Value> {
+pub async fn manifest(a: &State, v: &mut Value, linux: bool) -> Result<Value> {
     let formats = v["formats"].as_array().context("formats")?;
     let picks = select(formats, linux, |i| {
         let t = &formats[i];

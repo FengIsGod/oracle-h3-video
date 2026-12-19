@@ -306,7 +306,6 @@ fn restrict_player_version() {
 }
 pub async fn resolve(
     state: &super::State,
-    media: &super::Media,
     data: &[u8],
     target: &str,
     linux: bool,
@@ -334,6 +333,7 @@ pub async fn resolve(
     let html = fetch(get(target)).await?;
     ensure!(login_flag(&html)?, "login required");
     let page = embedded(&html, "ytInitialPlayerResponse = ")?;
+    let web_received = Instant::now();
     let watch_ms = started.elapsed().as_millis();
     let version = revision(&html)?;
     let d = &page["videoDetails"];
@@ -380,13 +380,16 @@ pub async fn resolve(
                     Some(Instant::now() + Duration::from_secs(120));
             }
         }
-        let (script, items) = result?;
-        candidate(state, script, items, false).await
+        let (script, items, delay) = result?;
+        let received = Instant::now();
+        let rows = candidate(state, script, items, false).await?;
+        ready("TV", received, delay, rows).await
     };
     let web_page = async {
         ensure!(web_available, "no WEB tracks");
         let script = web_script(state, version).await?;
-        candidate(state, script, web_items, true).await
+        let rows = candidate(state, script, web_items, true).await?;
+        ready("WEB", web_received, crate::availability::delay(&page), rows).await
     };
     let (tv, web_result) = tokio::join!(tv, web_page);
     let mut formats = Vec::new();
@@ -401,7 +404,7 @@ pub async fn resolve(
     }
     base["formats"] = Value::Array(formats);
     base["http_headers"] = json!({"User-Agent":UA});
-    let playback = crate::playback::manifest(media, &mut base, linux)
+    let playback = crate::playback::manifest(state, &mut base, linux)
         .await
         .map_err(|_| NoSource(base["web_availability"].clone()))?;
     eprintln!(
@@ -413,6 +416,27 @@ pub async fn resolve(
     );
     base["playback"] = playback;
     Ok(base)
+}
+async fn ready(
+    source: &str,
+    received: Instant,
+    delay: Duration,
+    rows: Vec<Value>,
+) -> Result<Vec<Value>> {
+    let remaining = delay.saturating_sub(received.elapsed());
+    eprintln!(
+        "{source} available_ms={} remaining_ms={}",
+        delay.as_millis(),
+        remaining.as_millis()
+    );
+    ensure!(
+        remaining <= Duration::from_secs(60),
+        "availability exceeds request budget"
+    );
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
+    Ok(rows)
 }
 async fn candidate(
     state: &super::State,
@@ -454,7 +478,7 @@ async fn tv_tracks(
     version: &str,
     header: &str,
     cookies: &[(&str, &str)],
-) -> Result<(Arc<Script>, Vec<Track>)> {
+) -> Result<(Arc<Script>, Vec<Track>, Duration)> {
     let web = &state.web;
     let js = state
         .scripts
@@ -504,7 +528,7 @@ async fn tv_tracks(
         player["playabilityStatus"]["status"] == "OK" && player["videoDetails"]["videoId"] == id,
         "TV unavailable"
     );
-    Ok((js, tracks(&player)))
+    Ok((js, tracks(&player), crate::availability::delay(&player)))
 }
 #[test]
 fn test_embedded() {
