@@ -76,7 +76,7 @@ let audio=mime.starts_with("audio/");
 Some(Track{url:Url::parse(&raw).ok()?,sig:field(c,"s"),sp:field(c,"sp").unwrap_or_else(||"signature".into()),meta:json!({"length":x["contentLength"].as_str().and_then(|s|s.parse::<u64>().ok()),"format_id":x["itag"].to_string(),"protocol":"https","height":x["height"],"ext":if mime.contains("mp4"){"mp4"}else{"webm"},"vcodec":if audio{"none"}else{codec},"acodec":if audio||codec.contains(','){codec}else{"none"}})})
 }).collect()
 }
-fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
+fn solve(js: String, items: Vec<Track>, web_track: bool) -> Result<Vec<Value>> {
     let mut ns: Vec<_> = items
         .iter()
         .filter_map(|t| field(t.url.query().unwrap_or(""), "n"))
@@ -87,7 +87,12 @@ fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
     let (answers, signatures) = if ns.is_empty() && sigs.is_empty() {
         (HashMap::new(), HashMap::new())
     } else {
-        crate::player::transform(&js, ns, sigs.into_iter().collect())?
+        let transform = if web_track {
+            crate::web_player::transform
+        } else {
+            crate::player::transform
+        };
+        transform(&js, ns, sigs.into_iter().collect())?
     };
     let mut out = vec![];
     for mut t in items {
@@ -259,7 +264,8 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         items.len(),
         player["playabilityStatus"]["status"]
     );
-    let ua = if items.is_empty() {
+    let web_track = items.is_empty();
+    let ua = if web_track {
         ensure!(
             page["playabilityStatus"]["status"] == "OK" && page["videoDetails"]["videoId"] == id,
             "page not playable"
@@ -291,11 +297,21 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         }
     }
     let mut result = json!({"title":d["title"],"duration":d["lengthSeconds"].as_str().and_then(|s|s.parse::<u64>().ok()),"thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),"subtitles":subtitles,"http_headers":{"User-Agent":ua}});
+    // Match yt-dlp 2026.12.12's per-client player variant selection.
+    // The WEB page has its own player context, independent of the TV request.
+    let js = if web_track {
+        fetch(web.get(format!(
+            "{WEB}/s/player/{version}/tv-player-ias.vflset/tv-player-ias.js"
+        )))
+        .await?
+    } else {
+        js
+    };
     drop(html);
     drop(page);
     drop(player);
     result["formats"] = Value::Array(
-        tokio::task::spawn_blocking(move || solve(js, items))
+        tokio::task::spawn_blocking(move || solve(js, items, web_track))
             .await
             .context("join")??,
     );

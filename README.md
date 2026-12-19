@@ -1,6 +1,6 @@
 # Oracle H3 Video
 
-Single-user experimental Rust server and CLI for YouTube. The CLI uses HTTP/3. The server defaults to HTTP/3 and also supports a loopback HTTP origin. The native-extractor branch uses reqwest for YouTube requests, serde_json for metadata, and the Rust Boa engine with a limited player function set for player JavaScript. It does not invoke yt-dlp, Deno or Python. No transcoding or media storage. No graphical player is included.
+Single-user experimental Rust server and CLI for YouTube. The CLI uses HTTP/3. The server defaults to HTTP/3 and also supports a loopback HTTP origin. The native-extractor branch uses reqwest for YouTube requests, serde_json for metadata, Boa for TV playback, and upstream EJS 0.9.0 in embedded QuickJS for WEB. It does not invoke yt-dlp, Deno or Python. No transcoding or media storage. No graphical player is included.
 
 ## Build and test
 
@@ -31,7 +31,7 @@ One token grants all permissions. Cookies are filtered to YouTube, encrypted at 
 
 ## Compatibility checks
 
-The TV player request follows [yt-dlp 2026.12.12](https://github.com/yt-dlp/yt-dlp/tree/2026.12.12/yt_dlp/extractor/youtube). The Rust adapter follows the pool matching, URL construction and result validation in [EJS 0.9.0](https://github.com/yt-dlp/ejs/tree/0.9.0/src/yt/solver) and yt-dlp's challenge director. Both upstream projects publish this code under the Unlicense. Deno 2.9.9 is used only as an independent reference. The server uses Boa with a reduced set of player functions. It targets the tested player layout and does not implement the complete EJS AST visitor. New player layouts, account verification requirements, or protected formats may fail.
+The TV player request follows [yt-dlp 2026.12.12](https://github.com/yt-dlp/yt-dlp/tree/2026.12.12/yt_dlp/extractor/youtube). The Rust adapter follows the pool matching, URL construction and result validation in [EJS 0.9.0](https://github.com/yt-dlp/ejs/tree/0.9.0/src/yt/solver) and yt-dlp's challenge director. Both upstream projects publish this code under the Unlicense. Deno 2.9.9 is used only as an independent reference. The TV path uses Boa with a reduced set of player functions. It targets the tested player layout and does not implement the complete EJS AST visitor. New player layouts, account verification requirements, or protected formats may fail.
 
 Run the parity binary on the test host against the public script used for the three synthetic inputs. No account data is involved. The script is not redistributed.
 
@@ -71,3 +71,11 @@ Generate each independently with openssl rand -hex 32. Keep KEY on the host.
 Enable and start oracle-h3-video.service. The service stores its encrypted jar
 in its private systemd state directory. The proxy terminates TLS and must
 be trusted with request headers and bodies. Disable request body/header logging.
+
+For a signed-in watch page with matching video ID and playability OK,
+the server can use WEB tracks if the TV API fails or has no direct tracks.
+The WEB player uses the non-TCL variant for the same player revision and
+the vendored EJS library under QuickJS (rquickjs, a native C dependency).
+The embedded runtime has no external host bindings. Its heap is limited
+to 120 MiB and the interrupt deadline is 20 seconds. No cookies or account
+metadata are passed to the JS engine. WEB may offer only a combined MP4.

@@ -1,6 +1,7 @@
 mod native;
 mod playback;
 mod player;
+mod web_player;
 use anyhow::{ensure, Result};
 use bytes::{Buf, Bytes};
 use chacha20poly1305::{
