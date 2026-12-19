@@ -55,6 +55,13 @@ fn jar(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 impl State {
+    fn media_request(&self, link: &str, v: &Value) -> reqwest::RequestBuilder {
+        let mut request = self.web.get(link).header("accept-encoding", "identity");
+        if let Some(ua) = v["http_headers"]["User-Agent"].as_str() {
+            request = request.header("user-agent", ua);
+        }
+        request
+    }
     fn read(&self) -> Result<Vec<u8>> {
         let b = fs::read("cookies.enc")?;
         ensure!(b.len() > 12);
@@ -236,10 +243,7 @@ _=>None};
     let Some(link) = link.filter(|l| allowed(l)) else {
         return reply(&mut s, 404, json!("not found")).await;
     };
-    let mut req = a.web.get(link);
-    if let Some(ua) = v["http_headers"]["User-Agent"].as_str() {
-        req = req.header("user-agent", ua)
-    }
+    let mut req = a.media_request(link, &v);
     if let Some(range) = r.headers().get("range") {
         req = req.header("range", range)
     }

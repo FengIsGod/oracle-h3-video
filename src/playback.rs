@@ -31,13 +31,8 @@ async fn length(a: &State, v: &Value, t: &Value) -> Result<u64> {
     let url = t["url"].as_str().context("url")?;
     ensure!(allowed(url));
     let res = a
-        .web
-        .get(url)
+        .media_request(url, v)
         .header("range", "bytes=0-0")
-        .header(
-            "user-agent",
-            v["http_headers"]["User-Agent"].as_str().unwrap_or_default(),
-        )
         .send()
         .await?;
     if res.status() != 206 {
