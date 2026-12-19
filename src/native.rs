@@ -368,13 +368,13 @@ pub async fn resolve(
         {
             anyhow::bail!("cooldown");
         }
-        let wait = Duration::from_secs(if web_available { 4 } else { 30 });
+        let wait = Duration::from_secs(30);
         let result = tokio::time::timeout(wait, tv_tracks(state, id, version, &header, &cookies))
             .await
             .context("TV deadline")
             .and_then(|r| r);
         if let Err(e) = &result {
-            if matches!(e.to_string().as_str(), "player HTTP 403" | "TV deadline") {
+            if matches!(e.to_string().as_str(), "player HTTP 403") {
                 *state.scripts.tv_retry.lock().await =
                     Some(Instant::now() + Duration::from_secs(120));
             }
