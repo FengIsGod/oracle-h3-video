@@ -7,12 +7,16 @@ use url::Url;
 const WEB: &str = "https://www.youtube.com";
 const UA:&str="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 async fn fetch(req: RequestBuilder) -> Result<String> {
-    let mut res = req
-        .send()
-        .await
-        .context("send")?
-        .error_for_status()
-        .context("http")?;
+    let mut res = req.send().await.context("send")?;
+    if !res.status().is_success() {
+        let stage = match res.url().path() {
+            "/watch" => "watch",
+            "/results" => "search",
+            "/youtubei/v1/player" => "player",
+            _ => "script",
+        };
+        anyhow::bail!("{stage} HTTP {}", res.status().as_u16());
+    }
     let mut buf = Vec::new();
     while let Some(b) = res.chunk().await.context("read")? {
         ensure!(buf.len() + b.len() <= 8 * 1024 * 1024, "size");
@@ -111,7 +115,7 @@ fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
     ensure!(!out.is_empty(), "no solved urls");
     Ok(out)
 }
-fn session_header(data: &[u8]) -> Result<(u64, Vec<(&str, &str)>, String)> {
+fn session_header(data: &[u8]) -> Result<(Vec<(&str, &str)>, String)> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -132,7 +136,7 @@ fn session_header(data: &[u8]) -> Result<(u64, Vec<(&str, &str)>, String)> {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("; ");
-    Ok((now, cookies, header))
+    Ok((cookies, header))
 }
 
 // Only accept a positive flag in a parsed YouTube configuration object.
@@ -151,7 +155,7 @@ fn login_flag(html: &str) -> Result<bool> {
         .context("missing login flag")
 }
 pub async fn logged_in(web: &Client, data: &[u8]) -> Result<bool> {
-    let Ok((_, _, header)) = session_header(data) else {
+    let Ok((_, header)) = session_header(data) else {
         return Ok(false);
     };
     let html = fetch(
@@ -171,7 +175,7 @@ fn require_explicit_login() {
     assert!(session_header(b".youtube.com\tTRUE\t/\tTRUE\t1\tTEST\tvalue").is_err());
 }
 pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
-    let (now, cookies, header) = session_header(data)?;
+    let (cookies, header) = session_header(data)?;
     let get = |u: &str| {
         web.get(u)
             .header("cookie", &header)
@@ -229,6 +233,9 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         .iter()
         .find(|(k, _)| *k == "SAPISID" || *k == "__Secure-3PAPISID")
     {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
         let hash = hex::encode(Sha1::digest(format!("{now} {sid} {WEB}")));
         req = req
             .header("authorization", format!("SAPISIDHASH {now}_{hash}"))
