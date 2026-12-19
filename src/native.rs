@@ -179,7 +179,8 @@ fn require_explicit_login() {
     assert!(login_flag(r#"ytcfg.set({"LOGGED_IN":"true"});"#).is_err());
     assert!(session_header(b".youtube.com\tTRUE\t/\tTRUE\t1\tTEST\tvalue").is_err());
 }
-pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
+pub async fn resolve(state: &super::State, data: &[u8], target: &str) -> Result<Value> {
+    let web = &state.web;
     let (cookies, header) = session_header(data)?;
     let get = |u: &str| {
         web.get(u)
@@ -201,7 +202,6 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
     let html = fetch(get(target)).await?;
     ensure!(login_flag(&html)?, "login required");
     let page = embedded(&html, "ytInitialPlayerResponse = ")?;
-    const MEDIA_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
     let version = html
         .split_once("/s/player/")
         .context("version")?
@@ -213,6 +213,77 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         version.len() == 8 && version.bytes().all(|b| b.is_ascii_hexdigit()),
         "version"
     );
+    let d = &page["videoDetails"];
+    let mut subtitles = json!({});
+    for cap in page
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let (Some(lang), Some(link)) = (cap["languageCode"].as_str(), cap["baseUrl"].as_str()) {
+            if cap["kind"] != "asr" {
+                subtitles[lang] = json!([{"ext":"vtt","url":format!("{link}&fmt=vtt")}]);
+            }
+        }
+    }
+    let base = json!({"title":d["title"],"duration":d["lengthSeconds"].as_str().and_then(|s|s.parse::<u64>().ok()),"thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),"subtitles":subtitles});
+    // Try the higher-quality TV tracks first. Keep the signed-in WEB
+    // response available even if a TV format fails a real media read.
+    for web_track in [false, true] {
+        let source = if web_track { "WEB" } else { "TV" };
+        let candidate: Result<Value> = async {
+            let (js, items, ua) = if web_track {
+                ensure!(
+                    page["playabilityStatus"]["status"] == "OK"
+                        && page["videoDetails"]["videoId"] == id,
+                    "page not playable"
+                );
+                let items = tracks(&page);
+                ensure!(!items.is_empty(), "no web tracks");
+                let js = fetch(web.get(format!(
+                    "{WEB}/s/player/{version}/tv-player-ias.vflset/tv-player-ias.js"
+                )))
+                .await?;
+                (js, items, UA)
+            } else {
+                let (js, items) = tv_tracks(web, id, version, &header, &cookies).await?;
+                (js, items, MEDIA_UA)
+            };
+            ensure!(!items.is_empty(), "no direct media");
+            let mut result = base.clone();
+            result["http_headers"] = json!({"User-Agent":ua});
+            result["formats"] = Value::Array(
+                tokio::task::spawn_blocking(move || solve(js, items, web_track))
+                    .await
+                    .context("join")??,
+            );
+            let playback = crate::playback::manifest(state, &result).await?;
+            result["playback"] = playback;
+            Ok(result)
+        }
+        .await;
+        match candidate {
+            Ok(v) => {
+                eprintln!("selected {source} height={}", v["playback"]["height"]);
+                return Ok(v);
+            }
+            Err(e) => eprintln!(
+                "{source} unavailable: {:.35}",
+                e.to_string().split(':').next().unwrap_or_default()
+            ),
+        }
+    }
+    anyhow::bail!("no playable source")
+}
+const MEDIA_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+async fn tv_tracks(
+    web: &Client,
+    id: &str,
+    version: &str,
+    header: &str,
+    cookies: &[(&str, &str)],
+) -> Result<(String, Vec<Track>)> {
     let js = fetch(web.get(format!(
         "{WEB}/s/player/{version}/player_ias_tcl.vflset/en_US/base.js"
     )))
@@ -228,7 +299,7 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         .context("timestamp")?;
     let mut req = web
         .post(format!("{WEB}/youtubei/v1/player"))
-        .header("cookie", &header)
+        .header("cookie", header)
         .header("origin", WEB)
         .header("x-youtube-client-name", "7")
         .header("x-youtube-client-version", "5.20260707")
@@ -247,75 +318,14 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
             .header("x-origin", WEB);
     }
     let body = json!({"videoId":id,"context":{"client":{"clientName":"TVHTML5","clientVersion":"5.20260707","userAgent":MEDIA_UA}},"playbackContext":{"contentPlaybackContext":{"signatureTimestamp":sts}}});
-    let player: Value = match fetch(req.body(body.to_string())).await {
-        Ok(body) => serde_json::from_str(&body).context("player json")?,
-        Err(err)
-            if page["playabilityStatus"]["status"] == "OK"
-                && page["videoDetails"]["videoId"] == id =>
-        {
-            eprintln!("TV request failed ({err}), checking signed-in watch page");
-            Value::Null
-        }
-        Err(err) => return Err(err),
-    };
-    let mut items = tracks(&player);
-    eprintln!(
-        "native tracks={} status={}",
-        items.len(),
-        player["playabilityStatus"]["status"]
-    );
-    let web_track = items.is_empty();
-    let ua = if web_track {
-        ensure!(
-            page["playabilityStatus"]["status"] == "OK" && page["videoDetails"]["videoId"] == id,
-            "page not playable"
-        );
-        items = tracks(&page);
-        eprintln!("watch tracks={}", items.len());
-        UA
-    } else {
-        MEDIA_UA
-    };
-    eprintln!(
-        "ciphered tracks={}",
-        items.iter().filter(|t| t.sig.is_some()).count()
-    );
 
-    ensure!(!items.is_empty(), "no direct media");
-    let d = &page["videoDetails"];
-    let mut subtitles = json!({});
-    for cap in page
-        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let (Some(lang), Some(link)) = (cap["languageCode"].as_str(), cap["baseUrl"].as_str()) {
-            if cap["kind"] != "asr" {
-                subtitles[lang] = json!([{"ext":"vtt","url":format!("{link}&fmt=vtt")}]);
-            }
-        }
-    }
-    let mut result = json!({"title":d["title"],"duration":d["lengthSeconds"].as_str().and_then(|s|s.parse::<u64>().ok()),"thumbnail":format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),"subtitles":subtitles,"http_headers":{"User-Agent":ua}});
-    // Match yt-dlp 2026.12.12's per-client player variant selection.
-    // The WEB page has its own player context, independent of the TV request.
-    let js = if web_track {
-        fetch(web.get(format!(
-            "{WEB}/s/player/{version}/tv-player-ias.vflset/tv-player-ias.js"
-        )))
-        .await?
-    } else {
-        js
-    };
-    drop(html);
-    drop(page);
-    drop(player);
-    result["formats"] = Value::Array(
-        tokio::task::spawn_blocking(move || solve(js, items, web_track))
-            .await
-            .context("join")??,
+    let player: Value =
+        serde_json::from_str(&fetch(req.body(body.to_string())).await?).context("player json")?;
+    ensure!(
+        player["playabilityStatus"]["status"] == "OK" && player["videoDetails"]["videoId"] == id,
+        "TV unavailable"
     );
-    Ok(result)
+    Ok((js, tracks(&player)))
 }
 #[test]
 fn test_embedded() {

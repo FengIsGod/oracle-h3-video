@@ -25,28 +25,42 @@ fn choose<'a>(v: &'a Value) -> Option<(&'a Value, Option<&'a Value>)> {
     ))
 }
 async fn length(a: &State, v: &Value, t: &Value) -> Result<u64> {
-    if let Some(n) = t["length"].as_u64().filter(|&n| n > 0) {
-        return Ok(n);
-    }
     let url = t["url"].as_str().context("url")?;
     ensure!(allowed(url));
-    let res = a
+    let mut res = a
         .media_request(url, v)
-        .header("range", "bytes=0-0")
+        .header("range", "bytes=0-31")
         .send()
-        .await?;
-    if res.status() != 206 {
-        eprintln!("media length HTTP {}", res.status().as_u16());
-        anyhow::bail!("length unavailable");
-    }
-    Ok(res
+        .await
+        .context("media request")?;
+    ensure!(res.status() == 206, "media HTTP {}", res.status().as_u16());
+    let total = res
         .headers()
         .get("content-range")
         .context("range")?
         .to_str()?
-        .strip_prefix("bytes 0-0/")
+        .strip_prefix("bytes 0-31/")
         .context("length")?
-        .parse()?)
+        .parse::<u64>()?;
+    let mut sample = Vec::with_capacity(32);
+    while let Some(chunk) = res.chunk().await.context("media chunk")? {
+        ensure!(sample.len() + chunk.len() <= 32, "oversized range");
+        sample.extend_from_slice(&chunk);
+    }
+    ensure!(valid_sample(total, &sample), "invalid MP4 sample");
+    Ok(total)
+}
+fn valid_sample(total: u64, sample: &[u8]) -> bool {
+    total >= 32 && sample.len() == 32 && &sample[4..8] == b"ftyp"
+}
+#[test]
+fn reject_unplayable_media() {
+    let mut b = [0; 32];
+    assert!(!valid_sample(100, &b));
+    b[4..8].copy_from_slice(b"ftyp");
+    assert!(valid_sample(100, &b));
+    assert!(!valid_sample(100, &b[..12]));
+    assert!(!valid_sample(10, &b));
 }
 pub async fn manifest(a: &State, v: &Value) -> Result<Value> {
     let (video, audio) = choose(v).context("no AVC/AAC")?;

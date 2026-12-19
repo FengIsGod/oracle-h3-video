@@ -71,7 +71,7 @@ impl State {
             .map_err(|_| anyhow::anyhow!("cookie authentication failed"))
     }
     async fn extract(&self, data: &[u8], target: &str) -> Result<Value> {
-        native::resolve(&self.web, data, target).await.map_err(|e| {
+        native::resolve(self, data, target).await.map_err(|e| {
             eprintln!(
                 "native stage: {}",
                 e.to_string()
@@ -203,8 +203,18 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
     let v = match guard.as_ref() {
         Some((k, t, v)) if k == &target && t.elapsed() < Duration::from_secs(180) => v.clone(),
         _ => {
-            let Ok(v) = a.extract(&data, &target).await else {
-                return reply(&mut s, 502, json!("extraction failed")).await;
+            let v = match a.extract(&data, &target).await {
+                Ok(v) => v,
+                Err(e) if e.to_string() == "no playable source" => {
+                    return reply(&mut s, 422, json!("no playable source")).await
+                }
+                Err(e)
+                    if matches!(e.to_string().as_str(), "cookies expired" | "login required") =>
+                {
+                    *guard = None;
+                    return reply(&mut s, 428, json!("login required")).await;
+                }
+                Err(_) => return reply(&mut s, 502, json!("extraction failed")).await,
             };
             let v = Arc::new(v);
             if !target.starts_with("ytsearch") {
@@ -229,10 +239,7 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
         .await;
     }
     if matches!(parts.as_slice(), ["", "v1", "videos", _, "playback"]) {
-        return match playback::manifest(&a, &v).await {
-            Ok(m) => reply(&mut s, 200, m).await,
-            Err(_) => reply(&mut s, 422, json!("No compatible MP4 tracks")).await,
-        };
+        return reply(&mut s, 200, v["playback"].clone()).await;
     }
     let formats = list("formats");
     let link=match parts.as_slice(){

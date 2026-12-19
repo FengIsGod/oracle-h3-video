@@ -17,7 +17,7 @@ const BUNDLE: &str = concat!(
 );
 fn evaluate(input: String) -> Result<Value> {
     let rt = Runtime::new().context("web runtime")?;
-    rt.set_memory_limit(120 * 1024 * 1024);
+    rt.set_memory_limit(288 * 1024 * 1024);
     rt.set_max_stack_size(1024 * 1024);
     let start = Instant::now();
     rt.set_interrupt_handler(Some(Box::new(move || {
@@ -28,7 +28,23 @@ fn evaluate(input: String) -> Result<Value> {
         cx.eval::<(), _>(BUNDLE).context("web bundle")?;
         cx.globals().set("inputJson", input).context("web input")?;
         cx.eval::<String, _>("JSON.stringify(jsc.default(JSON.parse(inputJson)).responses)")
-            .context("web evaluation")
+            .map_err(|_| {
+                let exc = cx.catch();
+                let message = exc
+                    .as_exception()
+                    .and_then(|e| e.message())
+                    .unwrap_or_default();
+                let category = if message.contains("memory") {
+                    "memory"
+                } else if message.contains("stack") {
+                    "stack"
+                } else if start.elapsed() >= Duration::from_secs(20) {
+                    "deadline"
+                } else {
+                    "runtime"
+                };
+                anyhow::anyhow!("web evaluation {category}")
+            })
     })?;
     Ok(serde_json::from_str(&out)?)
 }

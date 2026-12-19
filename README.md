@@ -73,9 +73,17 @@ in its private systemd state directory. The proxy terminates TLS and must
 be trusted with request headers and bodies. Disable request body/header logging.
 
 For a signed-in watch page with matching video ID and playability OK,
-the server can use WEB tracks if the TV API fails or has no direct tracks.
+the server can use WEB tracks if TV extraction, format selection or the media probe fails.
 The WEB player uses the non-TCL variant for the same player revision and
 the vendored EJS library under QuickJS (rquickjs, a native C dependency).
 The embedded runtime has no external host bindings. Its heap is limited
-to 120 MiB and the interrupt deadline is 20 seconds. No cookies or account
+to 288 MiB and the interrupt deadline is 20 seconds. No cookies or account
 metadata are passed to the JS engine. WEB may offer only a combined MP4.
+
+All player and script choices are made by the server. The desktop and iOS
+clients only specify a video ID. Before accepting a source, the server reads
+bytes 0 through 31 of each selected track, checks the HTTP 206 range and MP4
+file type box, and uses the observed total sizes in the playback manifest.
+Only verified results enter the cache. A failed probe can reduce the available
+resolution. WEB extraction can temporarily use more memory than TV extraction.
+The systemd service imposes a 352 MiB ceiling for the whole process.
