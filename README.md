@@ -27,7 +27,7 @@ RANGE=bytes=0-65535 ./video GET /v1/videos/jNQXAC9IVRw/streams/FORMAT_ID > sampl
 ./video DELETE /v1/cookies
 ```
 
-One token grants all permissions. Cookies are filtered to YouTube, encrypted at rest with ChaCha20-Poly1305 and decrypted in memory for native requests. Upload probes a public video before replacing the jar. Success indicates extraction works, not proof of account identity. A probe can fail when a video becomes unavailable. Status reports local configuration only. The extractor runs one job at a time. The last video is cached in RAM for three minutes. Only direct HTTPS formats and manual VTT subtitles are targeted. No redirect following, live manifests, automatic token refresh, multi-user isolation or fallback to TCP. Keep on loopback during testing.
+One token grants all permissions. Cookies are filtered to YouTube, encrypted at rest with ChaCha20-Poly1305 and decrypted in memory for native requests. Upload probes a public video before replacing the jar. Upload and new playback manifests require an explicit LOGGED_IN=true flag in the YouTube watch page and successful extraction. GET /v1/session checks current login with YouTube. A missing flag fails closed. Already issued streams can use cached metadata for up to three minutes after an external logout. A probe can fail when a video becomes unavailable. GET /v1/cookies reports local configuration only. The extractor runs one job at a time. The last video is cached in RAM for three minutes. Only direct HTTPS formats and manual VTT subtitles are targeted. No redirect following, live manifests, automatic token refresh, multi-user isolation or fallback to TCP. Keep on loopback during testing.
 
 ## Compatibility checks
 

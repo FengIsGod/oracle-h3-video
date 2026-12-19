@@ -111,7 +111,7 @@ fn solve(js: String, items: Vec<Track>) -> Result<Vec<Value>> {
     ensure!(!out.is_empty(), "no solved urls");
     Ok(out)
 }
-pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
+fn session_header(data: &[u8]) -> Result<(u64, Vec<(&str, &str)>, String)> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -132,6 +132,46 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("; ");
+    Ok((now, cookies, header))
+}
+
+// Only accept a positive flag in a parsed YouTube configuration object.
+// Other scripts, recommendations and user-generated text are not login evidence.
+fn login_flag(html: &str) -> Result<bool> {
+    html.split("ytcfg.set(")
+        .skip(1)
+        .filter_map(|tail| {
+            let config = serde_json::Deserializer::from_str(tail)
+                .into_iter::<Value>()
+                .next()?
+                .ok()?;
+            config.get("LOGGED_IN")?.as_bool()
+        })
+        .next()
+        .context("missing login flag")
+}
+pub async fn logged_in(web: &Client, data: &[u8]) -> Result<bool> {
+    let Ok((_, _, header)) = session_header(data) else {
+        return Ok(false);
+    };
+    let html = fetch(
+        web.get("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+            .header("cookie", header)
+            .header("user-agent", UA),
+    )
+    .await?;
+    login_flag(&html)
+}
+#[test]
+fn require_explicit_login() {
+    assert!(login_flag(r#"ytcfg.set({"LOGGED_IN":true});"#).unwrap());
+    assert!(!login_flag(r#"ytcfg.set({"LOGGED_IN":false});"#).unwrap());
+    assert!(login_flag(r#"{"LOGGED_IN":true}"#).is_err());
+    assert!(login_flag(r#"ytcfg.set({"LOGGED_IN":"true"});"#).is_err());
+    assert!(session_header(b".youtube.com\tTRUE\t/\tTRUE\t1\tTEST\tvalue").is_err());
+}
+pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
+    let (now, cookies, header) = session_header(data)?;
     let get = |u: &str| {
         web.get(u)
             .header("cookie", &header)
@@ -140,6 +180,7 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
     if let Some(q) = target.strip_prefix("ytsearch10:") {
         let html =
             fetch(get("https://www.youtube.com/results").query(&[("search_query", q)])).await?;
+        ensure!(login_flag(&html)?, "login required");
         let mut entries = vec![];
         search(&embedded(&html, "ytInitialData = ")?, &mut entries);
         return Ok(json!({"entries":entries}));
@@ -149,6 +190,7 @@ pub async fn resolve(web: &Client, data: &[u8], target: &str) -> Result<Value> {
         .context("target")?;
     ensure!(super::valid(id), "id");
     let html = fetch(get(target)).await?;
+    ensure!(login_flag(&html)?, "login required");
     let page = embedded(&html, "ytInitialPlayerResponse = ")?;
     const MEDIA_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
     let version = html

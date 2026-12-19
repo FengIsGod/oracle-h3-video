@@ -108,6 +108,24 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
         return reply(&mut s, 401, json!("unauthorized")).await;
     }
     let mut guard = a.lock.lock().await;
+    if p == "/v1/session" && r.method() == "GET" {
+        let Ok(data) = a.read() else {
+            return reply(&mut s, 200, json!({"configured":false,"logged_in":false})).await;
+        };
+        match native::logged_in(&a.web, &data).await {
+            Ok(true) => {
+                return reply(&mut s, 200, json!({"configured":true,"logged_in":true})).await
+            }
+            Ok(false) => {
+                *guard = None;
+                return reply(&mut s, 200, json!({"configured":true,"logged_in":false})).await;
+            }
+            Err(_) => {
+                *guard = None;
+                return reply(&mut s, 502, json!("login check unavailable")).await;
+            }
+        }
+    }
     if p == "/v1/cookies" {
         match r.method().as_str() {
             "DELETE" => {
@@ -170,6 +188,10 @@ async fn handle(a: Arc<State>, r: Request<()>, mut s: Stream) -> Result<()> {
         }
         _ => return reply(&mut s, 404, json!("unknown route")).await,
     };
+    // A new player must prove login again, even for a recently played video.
+    if matches!(parts.as_slice(), ["", "v1", "videos", _, "playback"]) {
+        *guard = None;
+    }
     let v = match guard.as_ref() {
         Some((k, t, v)) if k == &target && t.elapsed() < Duration::from_secs(180) => v.clone(),
         _ => {
