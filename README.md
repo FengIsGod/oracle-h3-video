@@ -1,6 +1,6 @@
 # Oracle H3 Video
 
-Single-user experimental Rust server and CLI for YouTube. The CLI and server use HTTP/3 only. The native-extractor branch uses reqwest for YouTube requests, serde_json for metadata, and the Rust Boa engine with a limited player function set for player JavaScript. It does not invoke yt-dlp, Deno or Python. No transcoding or media storage. No graphical player is included.
+Single-user experimental Rust server and CLI for YouTube. The CLI uses HTTP/3. The server defaults to HTTP/3 and also supports a loopback HTTP origin. The native-extractor branch uses reqwest for YouTube requests, serde_json for metadata, and the Rust Boa engine with a limited player function set for player JavaScript. It does not invoke yt-dlp, Deno or Python. No transcoding or media storage. No graphical player is included.
 
 ## Build and test
 
@@ -54,3 +54,20 @@ The [iOS client](https://github.com/FengIsGod/river-ios) uses this branch's auth
 The client uses `GET /v1/videos/{id}/streams/{format}` with bounded Range requests and checks HTTP/3, status 206, Content-Range and byte count. Media URLs and YouTube credentials stay on the server after import.
 
 Run `bash scripts/profile.sh 127.0.0.1:8443` in the service directory with TOKEN exported and cert.der matching the host. Transfer River.profile.json privately and remove it after import. It grants the same administrator privileges as TOKEN. Never publish this file. A loopback address works only on the same host. An isolated Oracle loopback service is unreachable from an iPhone without a private UDP path.
+
+## Linux and Hysteria 2
+
+The [Rust desktop client](https://github.com/FengIsGod/river-linux) shares
+the playback API with River. Set HTTP_BIND=127.0.0.1:25600 to replace the
+native QUIC listener with a loopback-only HTTP origin. Set the Hysteria
+masquerade proxy URL to http://127.0.0.1:25600 and use a public TLS certificate
+on Hysteria. No cert.der or key.der is needed in this mode. The existing
+pinned-certificate iOS profile is intended for the native QUIC listener.
+
+Install the Actions video binary at /usr/local/lib/oracle-h3-video/video
+and deploy/oracle-h3-video.service under /etc/systemd/system. Store TOKEN and
+KEY as separate lines of NAME=value in root-only /etc/oracle-h3-video.env.
+Generate each independently with openssl rand -hex 32. Keep KEY on the host.
+Enable and start oracle-h3-video.service. The service stores its encrypted jar
+in its private systemd state directory. The proxy terminates TLS and must
+be trusted with request headers and bodies. Disable request body/header logging.

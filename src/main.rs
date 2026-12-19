@@ -11,7 +11,8 @@ use http::{Request, Response};
 use serde_json::{json, Value};
 use std::{env, fs, sync::Arc, time::Duration};
 use tokio::{io::AsyncWriteExt, sync::Mutex};
-type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+mod loopback;
+use loopback::Stream;
 struct State {
     token: String,
     key: Cipher,
@@ -253,9 +254,10 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let token = env::var("TOKEN")?;
     ensure!(token.len() >= 32);
-    let cert = fs::read("cert.der")?;
+
     let args: Vec<_> = env::args().collect();
     if args.len() > 1 {
+        let cert = fs::read("cert.der")?;
         let c = reqwest::Client::builder()
             .http3_prior_knowledge()
             .http3_max_idle_timeout(Duration::from_secs(100))
@@ -301,6 +303,10 @@ async fn main() -> Result<()> {
             .read_timeout(Duration::from_secs(30))
             .build()?,
     });
+    if let Ok(addr) = env::var("HTTP_BIND") {
+        return loopback::serve(a, addr.parse()?).await;
+    }
+    let cert = fs::read("cert.der")?;
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
@@ -332,7 +338,7 @@ async fn main() -> Result<()> {
                 let a = a.clone();
                 tokio::spawn(async move {
                     if let Ok((r, s)) = resolver.resolve_request().await {
-                        let _ = handle(a, r, s).await;
+                        let _ = handle(a, r, Stream::H3(s)).await;
                     }
                 });
             }
