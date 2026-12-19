@@ -10,6 +10,9 @@ use std::{
 
 type Answers = HashMap<String, String>;
 const BUNDLE: &str = concat!(
+    // EJS 0.9.0 only clones plain identifier and string-literal AST nodes.
+    // QuickJS has no browser structuredClone global.
+    "globalThis.structuredClone ??= value => JSON.parse(JSON.stringify(value));\n",
     include_str!("../vendor/ejs/lib.min.js"),
     "\nfunction require(name){return (lib.lib??lib)[name]}\n",
     include_str!("../vendor/ejs/core.min.js"),
@@ -76,4 +79,23 @@ pub fn transform(js: &str, ns: Vec<String>, sigs: Vec<String>) -> Result<(Answer
 #[test]
 fn malformed_input_cannot_produce_tracks() {
     assert!(transform("invalid", vec!["example".into()], vec![]).is_err());
+}
+
+#[test]
+fn clone_web_ast_nodes() {
+    let rt = Runtime::new().unwrap();
+    let ctx = Context::full(&rt).unwrap();
+    ctx.with(|cx| {
+        cx.eval::<(), _>(BUNDLE).unwrap();
+        assert!(cx
+            .eval::<bool, _>(
+                r#"
+          const a = {type:"Identifier",name:"a",loc:{line:5}};
+          const b = structuredClone(a);
+          b.loc.line=6;
+          a.loc.line===5 && b.name===a.name
+        "#
+            )
+            .unwrap());
+    });
 }
